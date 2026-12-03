@@ -11,7 +11,7 @@ class CheckVoiceDataActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         val prefs = TtsPreferences.getInstance(applicationContext)
-        val voices = VoiceCatalogSnapshotStore.getOrDefault(prefs.resolveDefaultLocale())
+        val voices = VoiceCatalogSnapshotStore.getOrDefault(prefs.resolveDefaultLocale(), prefs)
         @Suppress("DEPRECATION")
         val requested = intent?.getStringArrayListExtra(TextToSpeech.Engine.EXTRA_CHECK_VOICE_DATA_FOR)
 

@@ -3,6 +3,8 @@ package io.github.chenye.genaitts.storage
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import io.github.chenye.genaitts.tts.AdvertisedVoice
+import io.github.chenye.genaitts.tts.VoiceCatalog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,8 +31,10 @@ class TtsPreferences(
     private val _settings = MutableStateFlow(readSnapshot())
     val settings: StateFlow<TtsSettingsSnapshot> = _settings.asStateFlow()
 
-    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        _settings.value = readSnapshot()
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key != KEY_CACHED_VOICE_CATALOG) {
+            _settings.value = readSnapshot()
+        }
     }
 
     init {
@@ -64,6 +68,20 @@ class TtsPreferences(
 
     fun resolveDefaultLocale(): Locale = _settings.value.resolveDefaultLocale()
 
+    fun getCachedVoiceCatalog(): List<AdvertisedVoice> =
+        VoiceCatalog.deserializeVoices(prefs.getString(KEY_CACHED_VOICE_CATALOG, null))
+
+    fun setCachedVoiceCatalog(voices: List<AdvertisedVoice>) {
+        val serialized = VoiceCatalog.serializeVoices(voices)
+        prefs.edit {
+            if (serialized.isEmpty()) {
+                remove(KEY_CACHED_VOICE_CATALOG)
+            } else {
+                putString(KEY_CACHED_VOICE_CATALOG, serialized)
+            }
+        }
+    }
+
     private fun readSnapshot(): TtsSettingsSnapshot {
         val voice = prefs.getString(KEY_SELECTED_VOICE, null)?.trim()?.takeIf { it.isNotEmpty() }
         val localeTag = prefs.getString(KEY_DEFAULT_LOCALE_TAG, DEFAULT_LOCALE_TAG)
@@ -83,6 +101,7 @@ class TtsPreferences(
         private const val KEY_SELECTED_VOICE = "selected_voice_name"
         private const val KEY_DEFAULT_LOCALE_TAG = "default_locale_tag"
         private const val KEY_ALLOW_VOICE_FALLBACK = "allow_voice_fallback"
+        private const val KEY_CACHED_VOICE_CATALOG = "cached_voice_catalog_v1"
         const val DEFAULT_LOCALE_TAG = "en-US"
 
         @Volatile

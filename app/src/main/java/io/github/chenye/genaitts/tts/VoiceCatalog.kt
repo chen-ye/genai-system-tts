@@ -252,4 +252,93 @@ object VoiceCatalog {
             else -> null
         }
     }
+
+    fun serializeVoices(voices: List<AdvertisedVoice>): String {
+        if (voices.isEmpty()) return ""
+        return voices.joinToString("\n") { voice ->
+            val localeTag = voice.locale.toLanguageTag().ifBlank { "en-US" }
+            listOf(
+                encodeField(voice.name),
+                encodeField(localeTag),
+                voice.installed.toString(),
+                voice.quality.toString(),
+                voice.latency.toString(),
+                voice.requiresNetwork.toString(),
+            ).joinToString("|")
+        }
+    }
+
+    fun deserializeVoices(raw: String?): List<AdvertisedVoice> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.lineSequence()
+            .mapNotNull { line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return@mapNotNull null
+                val parts = trimmed.split('|')
+                if (parts.size != 6) return@mapNotNull null
+                val name = decodeField(parts[0]).trim()
+                if (name.isEmpty()) return@mapNotNull null
+                val localeTag = decodeField(parts[1]).trim()
+                val locale = Locale.forLanguageTag(localeTag)
+                if (locale.language.isNullOrBlank() || locale.language == "und") return@mapNotNull null
+                val installed = parts[2].toBooleanStrictOrNull() ?: return@mapNotNull null
+                val quality = parts[3].toIntOrNull() ?: return@mapNotNull null
+                val latency = parts[4].toIntOrNull() ?: return@mapNotNull null
+                val requiresNetwork = parts[5].toBooleanStrictOrNull() ?: return@mapNotNull null
+                AdvertisedVoice(
+                    name = name,
+                    locale = locale,
+                    installed = installed,
+                    quality = quality,
+                    latency = latency,
+                    requiresNetwork = requiresNetwork,
+                )
+            }
+            .distinctBy { it.name.lowercase(Locale.ROOT) }
+            .toList()
+    }
+
+    private fun encodeField(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when (ch) {
+                '%' -> append("%25")
+                '|' -> append("%7C")
+                '\n' -> append("%0A")
+                '\r' -> append("%0D")
+                else -> append(ch)
+            }
+        }
+    }
+
+    private fun decodeField(value: String): String = buildString(value.length) {
+        var i = 0
+        while (i < value.length) {
+            if (value[i] == '%' && i + 2 < value.length) {
+                when (value.substring(i + 1, i + 3).uppercase(Locale.ROOT)) {
+                    "25" -> {
+                        append('%')
+                        i += 3
+                        continue
+                    }
+                    "7C" -> {
+                        append('|')
+                        i += 3
+                        continue
+                    }
+                    "0A" -> {
+                        append('\n')
+                        i += 3
+                        continue
+                    }
+                    "0D" -> {
+                        append('\r')
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            append(value[i])
+            i++
+        }
+    }
 }

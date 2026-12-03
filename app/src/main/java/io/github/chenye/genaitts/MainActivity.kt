@@ -267,7 +267,7 @@ private fun GenAiTtsScreen(
                 googleCandidates = emptyList(),
                 defaultLocale = preferredLocale,
             )
-            VoiceCatalogSnapshotStore.update(advertised)
+            VoiceCatalogSnapshotStore.update(advertised, preferences)
             if (settings.selectedVoiceName == null) {
                 result.voices.firstOrNull { it.availability == VoiceAvailability.AVAILABLE }?.let {
                     preferences.setSelectedVoiceName(it.name)

@@ -1,6 +1,14 @@
 package io.github.chenye.genaitts.tts
 
 import android.speech.tts.TextToSpeech
+import io.github.chenye.genaitts.storage.InMemorySharedPreferences
+import io.github.chenye.genaitts.storage.TtsPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -134,5 +142,167 @@ class VoiceCatalogTest {
         assertNotNull(VoiceCatalog.sampleTextForLanguage("eng"))
         assertNotNull(VoiceCatalog.sampleTextForLanguage("en"))
         assertNull(VoiceCatalog.sampleTextForLanguage("zzz"))
+    }
+
+    @Test
+    fun `serialize and deserialize voices round-trips fields including special characters`() {
+        val original = listOf(
+            AdvertisedVoice("en-us-x-star02", Locale.US, installed = true, quality = 500, latency = 100, requiresNetwork = false),
+            AdvertisedVoice("custom|voice%name", Locale.UK, installed = false, quality = 300, latency = 200, requiresNetwork = true),
+        )
+        val encoded = VoiceCatalog.serializeVoices(original)
+        val decoded = VoiceCatalog.deserializeVoices(encoded)
+        assertEquals(original, decoded)
+    }
+
+    @Test
+    fun `cold start hydrates persisted installed voices and returns valid default voice before refresh completes`() {
+        val backingStore = InMemorySharedPreferences()
+        val persistedStars = listOf("star02", "star04", "star05", "star08", "star11", "star12", "star13", "star16")
+            .map { star ->
+                AdvertisedVoice(
+                    name = "en-us-x-$star",
+                    locale = Locale.US,
+                    installed = true,
+                )
+            }
+
+        // Previous process run persisted the installed voice catalog
+        val priorPrefs = TtsPreferences(backingStore)
+        VoiceCatalogSnapshotStore.clearForTesting()
+        VoiceCatalogSnapshotStore.update(persistedStars, priorPrefs)
+
+        // Simulate am force-stop: clear in-memory snapshot and create fresh TtsPreferences + controller
+        VoiceCatalogSnapshotStore.clearForTesting()
+        val coldPrefs = TtsPreferences(backingStore)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val gate = CompletableDeferred<Unit>()
+        try {
+            val controller = VoiceCatalogController(
+                preferences = coldPrefs,
+                discoverMlKitVoices = {
+                    gate.await()
+                    emptyList()
+                },
+                queryGoogleVoices = {
+                    gate.await()
+                    emptyList()
+                },
+                scope = scope,
+                canBlockForInitialRefresh = { true },
+            )
+
+            // Must hydrate synchronously before super.onCreate() / onLoadLanguage()
+            controller.hydrateFromCache()
+            controller.startInitialRefresh(Locale.US)
+
+            // Even while async refresh is still blocked on gate, cold voices & defaultVoice are ready immediately
+            val coldVoices = controller.currentAdvertisedVoices()
+            assertEquals(8, coldVoices.size)
+            assertEquals(8, coldVoices.count { it.installed })
+            assertEquals(
+                TextToSpeech.LANG_COUNTRY_AVAILABLE,
+                VoiceCatalog.resolveLanguageAvailability(coldVoices, "eng", "USA", ""),
+            )
+            val defaultVoice = VoiceCatalog.selectDefaultVoiceName(
+                voices = coldVoices,
+                lang = "eng",
+                country = "USA",
+                variant = "",
+                preferredVoiceName = coldPrefs.getSelectedVoiceName(),
+            )
+            assertNotNull(defaultVoice)
+            assertTrue(defaultVoice in coldVoices.map { it.name })
+        } finally {
+            gate.complete(Unit)
+            scope.cancel()
+            VoiceCatalogSnapshotStore.clearForTesting()
+        }
+    }
+
+    @Test
+    fun `cold start with empty cache waits boundedly for initial refresh on binder thread`() {
+        val backingStore = InMemorySharedPreferences()
+        val coldPrefs = TtsPreferences(backingStore)
+        VoiceCatalogSnapshotStore.clearForTesting()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val stars = listOf("star02", "star04", "star05", "star08", "star11", "star12", "star13", "star16")
+            val controller = VoiceCatalogController(
+                preferences = coldPrefs,
+                discoverMlKitVoices = { locale ->
+                    delay(40)
+                    stars.map { star ->
+                        GenAiVoiceDescriptor("en-us-x-$star", locale, VoiceGender.UNKNOWN, VoiceAvailability.AVAILABLE)
+                    }
+                },
+                queryGoogleVoices = {
+                    delay(40)
+                    stars.map { star ->
+                        GoogleVoiceCandidate("en-us-x-$star-local", Locale.US, false, emptySet())
+                    }
+                },
+                scope = scope,
+                canBlockForInitialRefresh = { true },
+                initialRefreshTimeoutMs = 1_500L,
+            )
+
+            controller.hydrateFromCache()
+            controller.startInitialRefresh(Locale.US)
+
+            val voices = controller.currentAdvertisedVoices()
+            assertEquals(8, voices.size)
+            assertEquals(8, voices.count { it.installed })
+            assertEquals(8, coldPrefs.getCachedVoiceCatalog().count { it.installed })
+
+            val defaultVoice = VoiceCatalog.selectDefaultVoiceName(
+                voices = voices,
+                lang = "eng",
+                country = "USA",
+                variant = "",
+                preferredVoiceName = null,
+            )
+            assertNotNull(defaultVoice)
+            assertTrue(defaultVoice in voices.map { it.name })
+        } finally {
+            scope.cancel()
+            VoiceCatalogSnapshotStore.clearForTesting()
+        }
+    }
+
+    @Test
+    fun `cold start with empty cache never blocks when main thread check returns false`() {
+        val backingStore = InMemorySharedPreferences()
+        val coldPrefs = TtsPreferences(backingStore)
+        VoiceCatalogSnapshotStore.clearForTesting()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val gate = CompletableDeferred<Unit>()
+        try {
+            val controller = VoiceCatalogController(
+                preferences = coldPrefs,
+                discoverMlKitVoices = {
+                    gate.await()
+                    emptyList()
+                },
+                queryGoogleVoices = {
+                    gate.await()
+                    emptyList()
+                },
+                scope = scope,
+                canBlockForInitialRefresh = { false },
+                initialRefreshTimeoutMs = 1_500L,
+            )
+
+            controller.hydrateFromCache()
+            controller.startInitialRefresh(Locale.US)
+
+            val voices = controller.currentAdvertisedVoices()
+            assertEquals(8, voices.size)
+            assertEquals(0, voices.count { it.installed })
+        } finally {
+            gate.complete(Unit)
+            scope.cancel()
+            VoiceCatalogSnapshotStore.clearForTesting()
+        }
     }
 }

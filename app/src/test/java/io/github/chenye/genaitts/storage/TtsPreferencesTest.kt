@@ -40,6 +40,33 @@ class TtsPreferencesTest {
     }
 
     @Test
+    fun `cached voice catalog persists and reloads across instances`() {
+        val sharedPrefs = InMemorySharedPreferences()
+        val prefs = TtsPreferences(sharedPrefs)
+        assertTrue(prefs.getCachedVoiceCatalog().isEmpty())
+
+        val catalog = listOf(
+            io.github.chenye.genaitts.tts.AdvertisedVoice(
+                name = "en-us-x-star02",
+                locale = Locale.US,
+                installed = true,
+            ),
+            io.github.chenye.genaitts.tts.AdvertisedVoice(
+                name = "en-gb-x-star13",
+                locale = Locale.UK,
+                installed = false,
+            ),
+        )
+        prefs.setCachedVoiceCatalog(catalog)
+
+        val reloaded = TtsPreferences(sharedPrefs)
+        assertEquals(catalog, reloaded.getCachedVoiceCatalog())
+
+        reloaded.setCachedVoiceCatalog(emptyList())
+        assertTrue(TtsPreferences(sharedPrefs).getCachedVoiceCatalog().isEmpty())
+    }
+
+    @Test
     fun `blank locale falls back to en-US`() {
         val prefs = TtsPreferences(InMemorySharedPreferences())
         prefs.setDefaultLocaleTag("  ")
@@ -48,7 +75,7 @@ class TtsPreferencesTest {
     }
 }
 
-private class InMemorySharedPreferences : SharedPreferences {
+internal class InMemorySharedPreferences : SharedPreferences {
     private val store = linkedMapOf<String, Any?>()
     private val listeners = linkedSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
 

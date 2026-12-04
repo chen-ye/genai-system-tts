@@ -4,6 +4,7 @@ import android.media.AudioFormat
 import android.speech.tts.TextToSpeech
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -12,8 +13,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -439,70 +443,108 @@ class GoogleTtsBridgeLoopTest {
     }
 
     @Test
-    fun `normalizeRangeStart handles FileSynthesisCallback swapped and standard argument orders`() {
+    fun `RangeStartOrderDetector handles unambiguous swapped, standard, and invalid callbacks`() {
+        val swappedDetector = RangeStartOrderDetector("Hello world, this is a test sentence for verification.")
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 90, start = 4800, end = 0, frame = 5),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5)),
+            swappedDetector.onRangeStart(4800, 0, 5),
         )
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, swappedDetector.detectedOrder)
+
+        val zeroMarkerSwapped = RangeStartOrderDetector("Hello world, this is a test sentence for verification.")
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 0, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 90, start = 0, end = 0, frame = 5),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 0, start = 0, end = 5)),
+            zeroMarkerSwapped.onRangeStart(0, 0, 5),
         )
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, zeroMarkerSwapped.detectedOrder)
+
+        val standardDetector = RangeStartOrderDetector("Hello world, this is a test sentence for verification.")
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 90, start = 0, end = 5, frame = 4800),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5)),
+            standardDetector.onRangeStart(0, 5, 4800),
         )
-        assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 6000, start = 0, end = 5, frame = 4800),
-        )
-        assertNull(
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 90, start = -1, end = 0, frame = 5),
-        )
+        assertEquals(RangeStartOrder.STANDARD, standardDetector.detectedOrder)
+
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), standardDetector.onRangeStart(-1, 0, 5))
     }
 
     @Test
-    fun `normalizeRangeStart preserves standard calls with low frame indices up to 200`() {
+    fun `RangeStartOrderDetector buffers (10, 12, 18) without poisoning and disambiguates on subsequent callbacks`() {
+        // Case 1: Long text (> 4800 chars) where (10, 12, 18) and (19, 25, 4800) are BOTH numerically valid.
+        // Monotonic frame jump (18 -> 4800) vs adjacent text advance (12 -> 19) proves STANDARD without guessing.
+        val longText = "Check the it word here and keep reading. " + "word ".repeat(1200)
+        val longDetector = RangeStartOrderDetector(longText)
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), longDetector.onRangeStart(10, 12, 18))
+        assertNull(longDetector.detectedOrder)
+
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 12, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 0, end = 5, frame = 12),
+            listOf(
+                BridgeEvent.RangeStart(markerInFrames = 18, start = 10, end = 12),
+                BridgeEvent.RangeStart(markerInFrames = 4800, start = 19, end = 25),
+            ),
+            longDetector.onRangeStart(19, 25, 4800),
         )
+        assertEquals(RangeStartOrder.STANDARD, longDetector.detectedOrder)
+
+        // Case 2: (10, 12, 18) followed by (4800, 19, 25) -> standardValid=false proves AOSP_SWAPPED.
+        val swappedDetector = RangeStartOrderDetector(longText)
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), swappedDetector.onRangeStart(10, 12, 18))
+        assertNull(swappedDetector.detectedOrder)
+
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 40, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 0, end = 5, frame = 40),
+            listOf(
+                BridgeEvent.RangeStart(markerInFrames = 10, start = 12, end = 18),
+                BridgeEvent.RangeStart(markerInFrames = 4800, start = 19, end = 25),
+            ),
+            swappedDetector.onRangeStart(4800, 19, 25),
         )
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, swappedDetector.detectedOrder)
+
+        // Case 3: Short text where callback 2 exceeds textLength (4800 > text.length) -> locks STANDARD.
+        val shortDetector = RangeStartOrderDetector("Check the it word here today.")
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), shortDetector.onRangeStart(10, 12, 18))
+        assertNull(shortDetector.detectedOrder)
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 120, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 0, end = 5, frame = 120),
+            listOf(
+                BridgeEvent.RangeStart(markerInFrames = 18, start = 10, end = 12),
+                BridgeEvent.RangeStart(markerInFrames = 4800, start = 13, end = 17),
+            ),
+            shortDetector.onRangeStart(13, 17, 4800),
         )
-        assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 200, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 0, end = 5, frame = 200),
-        )
-        assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 25, start = 10, end = 18),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 10, end = 18, frame = 25),
-        )
+        assertEquals(RangeStartOrder.STANDARD, shortDetector.detectedOrder)
     }
 
     @Test
-    fun `normalizeRangeStart still detects AOSP swapped calls when standard span fails plausibility`() {
+    fun `RangeStartOrderDetector flushes ambiguous callbacks on Done using deterministic word-boundary alignment`() {
+        // Indices: "Read this it works well." -> 10..12 is "it", 12..18 is " works" (leading space, mid-text).
+        val stdText = "Read this it works well."
+        val stdDetector = RangeStartOrderDetector(stdText)
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), stdDetector.onRangeStart(10, 12, 18))
+        assertNull(stdDetector.detectedOrder)
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 100, start = 250, end = 256),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 600, start = 100, end = 250, frame = 256),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 18, start = 10, end = 12)),
+            stdDetector.flush(),
         )
+        assertEquals(RangeStartOrder.STANDARD, stdDetector.detectedOrder)
+
+        // Indices: "Say the word hello now." -> 10..13 is "rd ", 13..18 is "hello" -> AOSP_SWAPPED aligns cleanly.
+        val swapText = "Say the word hello now."
+        val swapDetector = RangeStartOrderDetector(swapText)
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), swapDetector.onRangeStart(10, 13, 18))
+        assertNull(swapDetector.detectedOrder)
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 0, start = 36, end = 40),
-            GoogleTtsPcmBridge.normalizeRangeStart(textLength = 500, start = 0, end = 36, frame = 40),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 10, start = 13, end = 18)),
+            swapDetector.flush(),
         )
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, swapDetector.detectedOrder)
     }
 
     @Test
-    fun `Star voice de-quantizes 4800, 9600, 14400 using acoustic speech onset`() {
+    fun `Star voice de-quantizes 4800, 9600, 14400 using 1-bucket lookahead and acoustic speech onset`() {
         val queue = LinkedBlockingQueue<BridgeEvent>()
         queue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
         queue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5))
-        // 960 silent frames (< 130 amplitude) followed by active speech starting exactly at frame 960.
+        // 960 silent frames followed by 480 active frames (> -48 dBFS over 10 ms RMS window) at frame 960.
         queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 960, amplitude = 20)))
         queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 480, amplitude = 1500)))
         queue.offer(BridgeEvent.RangeStart(markerInFrames = 9600, start = 6, end = 11))
@@ -521,8 +563,8 @@ class GoogleTtsBridgeLoopTest {
         assertEquals(
             listOf(
                 Triple(960, 0, 5),
-                Triple(7200, 6, 11),
-                Triple(12_000, 12, 18),
+                Triple(4800, 6, 11),
+                Triple(9600, 12, 18),
             ),
             sink.rangeStarts,
         )
@@ -532,12 +574,47 @@ class GoogleTtsBridgeLoopTest {
                 "audio:1920",
                 "audio:960",
                 "range:960:0:5",
-                "range:7200:6:11",
-                "range:12000:12:18",
+                "range:4800:6:11",
+                "range:9600:12:18",
                 "done",
             ),
             sink.callOrder,
         )
+    }
+
+    @Test
+    fun `Star voice 1-bucket proportional interpolation produces strictly distinct monotonic frames`() {
+        val queue = LinkedBlockingQueue<BridgeEvent>()
+        queue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
+        // Speech starts at frame 3000 inside 10 ms RMS window [2880, 3120) -> firstActiveFrame = 2880.
+        queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 3000, amplitude = 0)))
+        queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 480, amplitude = 1200)))
+        // Bucket 4800: two words "Hi" (len 2) and "there" (len 5) in [2880, 4800) -> 2880, 3428.
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 2))
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 3, end = 8))
+        // Bucket 9600: two words "my" (len 2) and "friend" (len 6) in [4800, 9600) -> 4800, 6000.
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 9600, start = 9, end = 11))
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 9600, start = 12, end = 18))
+        // Bucket 14398 (within +-2 tolerance of 14400): three equal-length words in [9600, 14400) -> 9600, 11200, 12800.
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 14_398, start = 19, end = 23))
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 14_398, start = 24, end = 28))
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 14_398, start = 29, end = 33))
+        queue.offer(BridgeEvent.Done)
+
+        val sink = RecordingSink(maxBufferSize = 16_384)
+        GoogleTtsPcmBridge.driveSynthesisEvents(
+            queue = queue,
+            sink = sink,
+            voiceName = "en-us-x-star04-voicelm-embedded",
+            isCancelled = { false },
+            onCancelEngine = {},
+        )
+
+        val frames = sink.rangeStarts.map { it.first }
+        assertEquals(listOf(2880, 3428, 4800, 6000, 9600, 11_200, 12_800), frames)
+        for (i in 1 until frames.size) {
+            assertTrue("Expected strictly increasing frames, got $frames", frames[i] > frames[i - 1])
+        }
     }
 
     @Test
@@ -600,24 +677,42 @@ class GoogleTtsBridgeLoopTest {
     }
 
     @Test
-    fun `Star voice preserves monotonic non-decreasing clamping when multiple words share a bucket`() {
-        val adjuster = StarRangeAdjuster(
-            voiceName = "en-us-x-star04-voicelm-embedded",
-            initialSampleRateHz = 24_000,
-        )
-        // Silent lead of 3000 frames (125 ms > step/2 = 2400 frames), then active speech at frame 3000.
-        adjuster.onPcmFrames(pcm16MonoSamples(count = 3000, amplitude = 0))
-        adjuster.onPcmFrames(pcm16MonoSamples(count = 200, amplitude = 1000))
-        assertEquals(3000L, adjuster.firstActiveFrame)
+    fun `Star voice flushes buffered bucket on Stopped and started Error`() {
+        val stoppedQueue = LinkedBlockingQueue<BridgeEvent>()
+        stoppedQueue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
+        stoppedQueue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 1200, amplitude = 1200)))
+        stoppedQueue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 2))
+        stoppedQueue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 3, end = 7))
+        stoppedQueue.offer(BridgeEvent.Stopped)
 
-        // Two words quantized into the first 4800-frame bucket: word 0 -> 3000, word 1 -> clamped >= 3000.
-        assertEquals(3000, adjuster.adjustMarker(4800))
-        assertEquals(3000, adjuster.adjustMarker(4800))
-        // Two words quantized into the 9600-frame bucket: both map to 7200 monotonically.
-        assertEquals(7200, adjuster.adjustMarker(9600))
-        assertEquals(7200, adjuster.adjustMarker(9600))
-        // Boundary tolerance +-2 still triggers de-quantization.
-        assertEquals(11_998, adjuster.adjustMarker(14_398))
+        val stoppedSink = RecordingSink(maxBufferSize = 8192)
+        GoogleTtsPcmBridge.driveSynthesisEvents(
+            queue = stoppedQueue,
+            sink = stoppedSink,
+            voiceName = "en-us-x-star02-local",
+            isCancelled = { false },
+            onCancelEngine = {},
+        )
+        assertEquals(listOf(Triple(0, 0, 2), Triple(1600, 3, 7)), stoppedSink.rangeStarts)
+        assertEquals(1, stoppedSink.doneCount)
+
+        val errorQueue = LinkedBlockingQueue<BridgeEvent>()
+        errorQueue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
+        errorQueue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 1200, amplitude = 1200)))
+        errorQueue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 2))
+        errorQueue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 3, end = 7))
+        errorQueue.offer(BridgeEvent.Error(TextToSpeech.ERROR_SYNTHESIS))
+
+        val errorSink = RecordingSink(maxBufferSize = 8192)
+        GoogleTtsPcmBridge.driveSynthesisEvents(
+            queue = errorQueue,
+            sink = errorSink,
+            voiceName = "en-us-x-star02-local",
+            isCancelled = { false },
+            onCancelEngine = {},
+        )
+        assertEquals(listOf(Triple(0, 0, 2), Triple(1600, 3, 7)), errorSink.rangeStarts)
+        assertEquals(listOf(TextToSpeech.ERROR_SYNTHESIS), errorSink.errors)
     }
 
     @Test
@@ -625,7 +720,7 @@ class GoogleTtsBridgeLoopTest {
         val queue = LinkedBlockingQueue<BridgeEvent>()
         queue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
         queue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5))
-        // Fewer than 4800 silent frames -> still buffering until Done arrives.
+        // Fewer than 12_000 silent frames -> still buffering until Done arrives.
         queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 1000, amplitude = 10)))
         queue.offer(BridgeEvent.Done)
 
@@ -643,15 +738,29 @@ class GoogleTtsBridgeLoopTest {
     }
 
     @Test
-    fun `Star voice stops buffering once streamedFrames reaches quantization step even if silent`() {
+    fun `Star voice buffers onset beyond 200 ms up to 500 ms before falling back`() {
+        // Leading silence of 300 ms (7200 frames > 200 ms stepFrames=4800) followed by speech at 7200.
+        val lateAdjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star08-local",
+            initialSampleRateHz = 24_000,
+        )
+        lateAdjuster.onPcmFrames(pcm16MonoSamples(count = 4800, amplitude = 0))
+        assertTrue(lateAdjuster.shouldBufferForOnset())
+        lateAdjuster.onPcmFrames(pcm16MonoSamples(count = 2400, amplitude = 0))
+        assertTrue(lateAdjuster.shouldBufferForOnset())
+        lateAdjuster.onPcmFrames(pcm16MonoSamples(count = 480, amplitude = 1200))
+        assertEquals(7200L, lateAdjuster.firstActiveFrame)
+        assertFalse(lateAdjuster.shouldBufferForOnset())
+
+        // Once 500 ms (12_000 frames) of pure silence passes, onset buffering stops and falls back.
         val queue = LinkedBlockingQueue<BridgeEvent>()
         queue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
         queue.offer(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5))
-        queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 4800, amplitude = 0)))
         queue.offer(BridgeEvent.RangeStart(markerInFrames = 9600, start = 6, end = 11))
+        queue.offer(BridgeEvent.AudioChunk(pcm16MonoSamples(count = 12_000, amplitude = 0)))
         queue.offer(BridgeEvent.Done)
 
-        val sink = RecordingSink(maxBufferSize = 16_384)
+        val sink = RecordingSink(maxBufferSize = 32_768)
         GoogleTtsPcmBridge.driveSynthesisEvents(
             queue = queue,
             sink = sink,
@@ -663,12 +772,12 @@ class GoogleTtsBridgeLoopTest {
         assertEquals(
             listOf(
                 Triple(2400, 0, 5),
-                Triple(7200, 6, 11),
+                Triple(4800, 6, 11),
             ),
             sink.rangeStarts,
         )
         assertEquals(
-            listOf("start", "audio:9600", "range:2400:0:5", "range:7200:6:11", "done"),
+            listOf("start", "audio:24000", "range:2400:0:5", "range:4800:6:11", "done"),
             sink.callOrder,
         )
     }
@@ -897,9 +1006,10 @@ class GoogleTtsBridgeLoopTest {
     }
 
     @Test
-    fun `Star voice WAV tail recovery flushes pending RangeStart immediately on onset chunk`() {
+    fun `Star voice WAV tail recovery discovers firstActiveFrame before flushing buffered bucket`() {
         // 960 silent frames (1920 bytes) + 480 active frames (960 bytes) = 2880 bytes total.
-        // With maxBufferSize = 2048, chunk 1 crosses frame 960 and discovers firstActiveFrame.
+        // With maxBufferSize = 2048, chunk 1 crosses frame 960 and discovers firstActiveFrame=960,
+        // while 1-bucket lookahead holds bucket 4800 until WAV tail finishes and Done flushes.
         val fullPcm = pcm16MonoSamples(count = 960, amplitude = 0) +
             pcm16MonoSamples(count = 480, amplitude = 1200)
         val wavFile = writeTempWav(
@@ -924,7 +1034,7 @@ class GoogleTtsBridgeLoopTest {
             )
 
             assertEquals(
-                listOf("start", "audio:2048", "range:960:0:5", "audio:832", "done"),
+                listOf("start", "audio:2048", "audio:832", "range:960:0:5", "done"),
                 sink.callOrder,
             )
         } finally {
@@ -933,104 +1043,454 @@ class GoogleTtsBridgeLoopTest {
     }
 
     @Test
-    fun `sticky UtteranceSession range-start order resolves ambiguous word 1+ (0, 6, 11)`() {
-        val swappedSession = UtteranceSession(textLength = 20)
+    fun `sticky UtteranceSession orderDetector resolves ambiguous word 1+ (0, 6, 11)`() {
+        val swappedSession = UtteranceSession(rawText = "Hello world test one")
         // Word 0: (start=0, end=0, frame=5) -> standardValid=false, swappedValid=true -> AOSP_SWAPPED
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 0, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(swappedSession, start = 0, end = 0, frame = 5),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 0, start = 0, end = 5)),
+            swappedSession.orderDetector.onRangeStart(arg0 = 0, arg1 = 0, arg2 = 5),
         )
         assertEquals(RangeStartOrder.AOSP_SWAPPED, swappedSession.detectedRangeStartOrder)
 
         // Word 1: (start=0, end=6, frame=11) is valid under BOTH orders; sticky AOSP_SWAPPED must win.
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 0, start = 6, end = 11),
-            GoogleTtsPcmBridge.normalizeRangeStart(swappedSession, start = 0, end = 6, frame = 11),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 0, start = 6, end = 11)),
+            swappedSession.orderDetector.onRangeStart(arg0 = 0, arg1 = 6, arg2 = 11),
         )
 
-        val standardSession = UtteranceSession(textLength = 20)
+        val standardSession = UtteranceSession(rawText = "Hello world test one")
         // Word 0: (start=0, end=5, frame=4800) -> frame > textLength -> unambiguously STANDARD
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5),
-            GoogleTtsPcmBridge.normalizeRangeStart(standardSession, start = 0, end = 5, frame = 4800),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5)),
+            standardSession.orderDetector.onRangeStart(arg0 = 0, arg1 = 5, arg2 = 4800),
         )
         assertEquals(RangeStartOrder.STANDARD, standardSession.detectedRangeStartOrder)
 
         // Subsequent ambiguous call keeps STANDARD order
         assertEquals(
-            BridgeEvent.RangeStart(markerInFrames = 11, start = 0, end = 6),
-            GoogleTtsPcmBridge.normalizeRangeStart(standardSession, start = 0, end = 6, frame = 11),
+            listOf(BridgeEvent.RangeStart(markerInFrames = 11, start = 0, end = 6)),
+            standardSession.orderDetector.onRangeStart(arg0 = 0, arg1 = 6, arg2 = 11),
         )
     }
 
     @Test
-    fun `StarRangeAdjuster detects onset for 8-bit, float, and stereo PCM and clamps late activeFrame`() {
-        // 8-bit unsigned PCM: 128 is silence; 129 -> abs(129-128)*256 = 256 >= 130
-        val pcm8Adjuster = StarRangeAdjuster(voiceName = "en-us-x-star02-local")
+    fun `StarRangeAdjuster 10 ms RMS onset ignores single-sample spikes across 8-bit, float, and stereo PCM`() {
+        // 24 kHz -> 10 ms RMS window = 240 frames; -48 dBFS ~ 0.00398.
+        // 8-bit unsigned PCM: 128 is silence; single spike 129 in 240-frame window has RMS = 0.0005 < 0.00398 (ignored).
+        val pcm8Adjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star02-local",
+            initialSampleRateHz = 24_000,
+        )
+        val pcm8SilentWithSpike = ByteArray(240) { 128.toByte() }.apply {
+            // Single-sample spike of 129 (1/128 / sqrt(240) ~= 0.0005 < 0.00398) must not trigger onset.
+            this[50] = 129.toByte()
+        }
         pcm8Adjuster.onPcmFrames(
-            buffer = byteArrayOf(128.toByte(), 128.toByte(), 129.toByte(), 128.toByte()),
+            buffer = pcm8SilentWithSpike,
             audioFormat = AudioFormat.ENCODING_PCM_8BIT,
             channelCount = 1,
         )
-        assertEquals(2L, pcm8Adjuster.firstActiveFrame)
-        assertEquals(4L, pcm8Adjuster.streamedFrames)
+        assertNull(pcm8Adjuster.firstActiveFrame)
+        val pcm8Active = ByteArray(240) { 130.toByte() } // 2/128 = 0.0156 > 0.00398
+        pcm8Adjuster.onPcmFrames(
+            buffer = pcm8Active,
+            audioFormat = AudioFormat.ENCODING_PCM_8BIT,
+            channelCount = 1,
+        )
+        assertEquals(240L, pcm8Adjuster.firstActiveFrame)
+        assertEquals(480L, pcm8Adjuster.streamedFrames)
 
-        // 32-bit float PCM: NaN and 0.0f ignored; 0.01f -> 0.01 * 32768 = 327.68 >= 130
-        val floatBuf = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).apply {
+        // 32-bit float PCM: NaN and single spike 0.02f ignored; sustained 0.01f over 240 frames triggers at frame 240.
+        val floatBuf = ByteBuffer.allocate(480 * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
             putFloat(Float.NaN)
-            putFloat(0.0f)
-            putFloat(0.001f) // 32.768 < 130
-            putFloat(-0.01f) // 327.68 >= 130 -> frame 3
+            putFloat(0.02f) // single spike -> 0.02 / sqrt(240) = 0.00129 < 0.00398
+            repeat(238) { putFloat(0.0f) }
+            repeat(240) { putFloat(-0.01f) } // sustained 0.01 > 0.00398 -> window starting at frame 240
         }.array()
-        val floatAdjuster = StarRangeAdjuster(voiceName = "en-us-x-star04-local")
+        val floatAdjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star04-local",
+            initialSampleRateHz = 24_000,
+        )
         floatAdjuster.onPcmFrames(
             buffer = floatBuf,
             audioFormat = AudioFormat.ENCODING_PCM_FLOAT,
             channelCount = 1,
         )
-        assertEquals(3L, floatAdjuster.firstActiveFrame)
-        assertEquals(4L, floatAdjuster.streamedFrames)
+        assertEquals(240L, floatAdjuster.firstActiveFrame)
+        assertEquals(480L, floatAdjuster.streamedFrames)
 
-        // Stereo 16-bit PCM: ch0 silent, ch1 active on frame 1 -> firstActiveFrame == 1, streamedFrames == 2
-        val stereoBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putShort(0) // frame 0 ch0
-            putShort(10) // frame 0 ch1
-            putShort(0) // frame 1 ch0
-            putShort(500) // frame 1 ch1
+        // Stereo 16-bit PCM: window 0 (240 frames) has ch0=0, ch1=10; window 1 (240 frames) has ch0=0, ch1=500.
+        val stereoBuf = ByteBuffer.allocate(480 * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+            repeat(240) {
+                putShort(0)
+                putShort(10)
+            }
+            repeat(240) {
+                putShort(0)
+                putShort(500)
+            }
         }.array()
-        val stereoAdjuster = StarRangeAdjuster(voiceName = "en-us-x-star11-local")
+        val stereoAdjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star11-local",
+            initialSampleRateHz = 24_000,
+        )
         stereoAdjuster.onPcmFrames(
             buffer = stereoBuf,
             audioFormat = AudioFormat.ENCODING_PCM_16BIT,
             channelCount = 2,
         )
-        assertEquals(1L, stereoAdjuster.firstActiveFrame)
-        assertEquals(2L, stereoAdjuster.streamedFrames)
+        assertEquals(240L, stereoAdjuster.firstActiveFrame)
+        assertEquals(480L, stereoAdjuster.streamedFrames)
 
-        // Clamp activeFrame with minOf(activeFrame, marker) in else branch
+        // Late onset (7200 frames = 300 ms) clamps bucket 0 start < bucketEnd (4800), and subsequent buckets use max(prevEnd, end-step).
         val lateOnsetAdjuster = StarRangeAdjuster(
             voiceName = "en-us-x-star02-local",
             initialSampleRateHz = 24_000,
         )
-        lateOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 10_000, amplitude = 0))
-        lateOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 100, amplitude = 1000))
-        assertEquals(10_000L, lateOnsetAdjuster.firstActiveFrame)
+        lateOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 7200, amplitude = 0))
+        lateOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 240, amplitude = 1000))
+        assertEquals(7200L, lateOnsetAdjuster.firstActiveFrame)
 
-        // Word 0 at 4800 -> centered 2400; Word 1 at 9600 -> clamped to minOf(10000, 9600) = 9600
-        assertEquals(2400, lateOnsetAdjuster.adjustMarker(4800))
-        assertEquals(9600, lateOnsetAdjuster.adjustMarker(9600))
-        // Word 2 at 14400 -> centered 12000 >= 10000
-        assertEquals(12_000, lateOnsetAdjuster.adjustMarker(14_400))
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), lateOnsetAdjuster.submitRangeStart(BridgeEvent.RangeStart(4800, 0, 5)))
+        val bucket0Out = lateOnsetAdjuster.submitRangeStart(BridgeEvent.RangeStart(9600, 6, 11))
+        assertEquals(listOf(BridgeEvent.RangeStart(4799, 0, 5)), bucket0Out)
+        val bucket1Out = lateOnsetAdjuster.submitRangeStart(BridgeEvent.RangeStart(14_400, 12, 18))
+        assertEquals(listOf(BridgeEvent.RangeStart(4800, 6, 11)), bucket1Out)
+        val bucket2Out = lateOnsetAdjuster.flush()
+        assertEquals(listOf(BridgeEvent.RangeStart(9600, 12, 18)), bucket2Out)
+    }
 
-        // Mid-bucket activeFrame (8000 between 7200 and 9600) still holds word 1 until 8000
-        val midOnsetAdjuster = StarRangeAdjuster(
+    @Test
+    fun `EngineVoiceCache avoids repeated queries, refreshes once on cache miss, and invalidates on rebind`() {
+        val star02 = GoogleVoiceCandidate(
+            name = "en-us-x-star02-local",
+            locale = Locale.US,
+            isNetworkConnectionRequired = false,
+            features = emptySet(),
+        )
+        val star05 = GoogleVoiceCandidate(
+            name = "en-us-x-star05-local",
+            locale = Locale.US,
+            isNetworkConnectionRequired = false,
+            features = emptySet(),
+        )
+
+        val fetchCount = AtomicInteger(0)
+        var handleVoices = setOf(star02)
+        var activeCache = EngineVoiceCache<GoogleVoiceCandidate>(
+            fetchVoices = {
+                fetchCount.incrementAndGet()
+                handleVoices
+            },
+            nameOf = { it.name },
+        )
+
+        // First resolve populates cache (1 fetch); second resolve for same voice hits cache (still 1 fetch).
+        val first = GoogleTtsPcmBridge.resolveVoiceWithCache(
+            cache = activeCache,
+            toCandidate = { it },
+            requestedVoiceName = "en-us-x-star02-local",
+            targetLocale = Locale.US,
+            allowFallback = true,
+        )
+        val second = GoogleTtsPcmBridge.resolveVoiceWithCache(
+            cache = activeCache,
+            toCandidate = { it },
+            requestedVoiceName = "en-us-x-star02-local",
+            targetLocale = Locale.US,
+            allowFallback = true,
+        )
+        assertEquals(star02, first)
+        assertEquals(star02, second)
+        assertEquals(1, fetchCount.get())
+
+        // Newly installed voice missing from cache triggers exactly 1 fallback refresh (even when allowFallback = true).
+        handleVoices = setOf(star02, star05)
+        val missRefresh = GoogleTtsPcmBridge.resolveVoiceWithCache(
+            cache = activeCache,
+            toCandidate = { it },
+            requestedVoiceName = "en-us-x-star05-local",
+            targetLocale = Locale.US,
+            allowFallback = true,
+        )
+        assertEquals(star05, missRefresh)
+        assertEquals(2, fetchCount.get())
+
+        // Subsequent lookup for star05 hits the refreshed cache with zero additional fetches.
+        assertEquals(
+            star05,
+            GoogleTtsPcmBridge.resolveVoiceWithCache(
+                cache = activeCache,
+                toCandidate = { it },
+                requestedVoiceName = "en-us-x-star05-local",
+                targetLocale = Locale.US,
+                allowFallback = true,
+            ),
+        )
+        assertEquals(2, fetchCount.get())
+
+        // Clearing the same cache instance forces a fresh query on the next lookup.
+        activeCache.clear()
+        assertEquals(
+            star02,
+            GoogleTtsPcmBridge.resolveVoiceWithCache(
+                cache = activeCache,
+                toCandidate = { it },
+                requestedVoiceName = "en-us-x-star02-local",
+                targetLocale = Locale.US,
+                allowFallback = false,
+            ),
+        )
+        assertEquals(3, fetchCount.get())
+
+        // Cold empty cache calls fetchVoices() once (never double-fetches).
+        val emptyFetchCount = AtomicInteger(0)
+        val emptyCache = EngineVoiceCache<GoogleVoiceCandidate>(
+            fetchVoices = {
+                emptyFetchCount.incrementAndGet()
+                emptySet()
+            },
+            nameOf = { it.name },
+        )
+        assertNull(
+            GoogleTtsPcmBridge.resolveVoiceWithCache(
+                cache = emptyCache,
+                toCandidate = { it },
+                requestedVoiceName = "en-us-x-star02-local",
+                targetLocale = Locale.US,
+                allowFallback = true,
+            ),
+        )
+        assertEquals(1, emptyFetchCount.get())
+    }
+
+    @Test
+    fun `EngineVoiceCache clear does not block on in-flight fetchVoices and rejects stale commit`() {
+        val star02 = GoogleVoiceCandidate(
+            name = "en-us-x-star02-local",
+            locale = Locale.US,
+            isNetworkConnectionRequired = false,
+            features = emptySet(),
+        )
+        val star05 = GoogleVoiceCandidate(
+            name = "en-us-x-star05-local",
+            locale = Locale.US,
+            isNetworkConnectionRequired = false,
+            features = emptySet(),
+        )
+
+        val fetchStarted = CountDownLatch(1)
+        val allowFetchReturn = CountDownLatch(1)
+        val fetchCount = AtomicInteger(0)
+        val cache = EngineVoiceCache<GoogleVoiceCandidate>(
+            fetchVoices = {
+                if (fetchCount.incrementAndGet() == 1) {
+                    fetchStarted.countDown()
+                    assertTrue(allowFetchReturn.await(5, TimeUnit.SECONDS))
+                    setOf(star02)
+                } else {
+                    setOf(star05)
+                }
+            },
+            nameOf = { it.name },
+        )
+
+        var firstResult: Set<GoogleVoiceCandidate>? = null
+        val fetchFinished = CountDownLatch(1)
+        val worker = Thread {
+            firstResult = cache.getVoices(forceRefresh = false)
+            fetchFinished.countDown()
+        }
+        worker.start()
+
+        assertTrue(fetchStarted.await(5, TimeUnit.SECONDS))
+        // clear() must return immediately without blocking on the in-flight fetchVoices()
+        cache.clear()
+        allowFetchReturn.countDown()
+        assertTrue(fetchFinished.await(5, TimeUnit.SECONDS))
+        worker.join(5_000)
+
+        assertEquals(setOf(star02), firstResult)
+        // Because clear() bumped generation while fetch 1 was in-flight, stale result was NOT committed.
+        assertEquals(setOf(star05), cache.getVoices(forceRefresh = false))
+        assertEquals(2, fetchCount.get())
+    }
+
+    @Test
+    fun `StarRangeAdjuster handles bucket overflow when word count exceeds bucket width`() {
+        // sampleRate=100 -> stepFrames = 20, rmsWindowFrames = 1
+        val adjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star02-local",
+            initialSampleRateHz = 100,
+        )
+        adjuster.onPcmFrames(pcm16MonoSamples(count = 10, amplitude = 1500))
+        assertEquals(0L, adjuster.firstActiveFrame)
+
+        // Submit 25 words into bucket 20 (N=25 > bucket width 20).
+        for (i in 0 until 25) {
+            val start = i * 3
+            assertEquals(
+                emptyList<BridgeEvent.RangeStart>(),
+                adjuster.submitRangeStart(BridgeEvent.RangeStart(markerInFrames = 20, start = start, end = start + 2)),
+            )
+        }
+        val bucket1Out = adjuster.submitRangeStart(BridgeEvent.RangeStart(markerInFrames = 40, start = 75, end = 77))
+        val bucket2Out = adjuster.flush()
+        val allOut = bucket1Out + bucket2Out
+
+        assertEquals(26, allOut.size)
+        val frames = allOut.map { it.markerInFrames }
+        for (i in 1 until frames.size) {
+            assertTrue("Expected strictly increasing frames on overflow, got $frames", frames[i] > frames[i - 1])
+        }
+        assertEquals(0, frames.first())
+        assertTrue(frames[25] > frames[24])
+    }
+
+    @Test
+    fun `StarRangeAdjuster bounds first grid bucket by bucketFloor when marker is at least 2x step`() {
+        // sampleRate=24_000 -> stepFrames = 4800, rmsWindowFrames = 240.
+        val adjuster = StarRangeAdjuster(
             voiceName = "en-us-x-star02-local",
             initialSampleRateHz = 24_000,
         )
-        midOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 8_000, amplitude = 0))
-        midOnsetAdjuster.onPcmFrames(pcm16MonoSamples(count = 100, amplitude = 1000))
-        assertEquals(2400, midOnsetAdjuster.adjustMarker(4800))
-        assertEquals(8000, midOnsetAdjuster.adjustMarker(9600))
+        adjuster.onPcmFrames(pcm16MonoSamples(count = 240, amplitude = 0))
+        adjuster.onPcmFrames(pcm16MonoSamples(count = 240, amplitude = 1500))
+        assertEquals(240L, adjuster.firstActiveFrame)
+
+        // First grid marker arrives at 9600 (>= 2 * 4800): bucketFloor = 9600 - 4800 = 4800.
+        assertEquals(
+            emptyList<BridgeEvent.RangeStart>(),
+            adjuster.submitRangeStart(BridgeEvent.RangeStart(markerInFrames = 9600, start = 0, end = 5)),
+        )
+        val flushed = adjuster.flush()
+        assertEquals(listOf(BridgeEvent.RangeStart(markerInFrames = 4800, start = 0, end = 5)), flushed)
+    }
+
+    @Test
+    fun `RangeStartOrderDetector flushes after MAX_BUFFERED_AMBIGUOUS = 16 callbacks and distinguishes invalid callbacks`() {
+        val text = "ab ".repeat(30)
+        val detector = RangeStartOrderDetector(text)
+
+        // 15 strictly monotonic ambiguous callbacks where 0 <= arg0 < arg1 < arg2 <= text.length and jump < 240.
+        for (i in 0 until 15) {
+            val arg0 = i * 3
+            val arg1 = i * 3 + 2
+            val arg2 = i * 3 + 5
+            val outcome = detector.onRangeStartWithStatus(arg0, arg1, arg2)
+            assertEquals(emptyList<BridgeEvent.RangeStart>(), outcome.events)
+            assertTrue("Callback $i should be marked buffered", outcome.buffered)
+            assertNull(detector.detectedOrder)
+        }
+
+        // 16th ambiguous callback hits MAX_BUFFERED_AMBIGUOUS = 16 and flushes all 16 using word-boundary scoring.
+        val flushOutcome = detector.onRangeStartWithStatus(15 * 3, 15 * 3 + 2, 15 * 3 + 5)
+        assertFalse(flushOutcome.buffered)
+        assertEquals(RangeStartOrder.STANDARD, detector.detectedOrder)
+        assertEquals(16, flushOutcome.events.size)
+        for (i in 0 until 16) {
+            assertEquals(
+                BridgeEvent.RangeStart(markerInFrames = i * 3 + 5, start = i * 3, end = i * 3 + 2),
+                flushOutcome.events[i],
+            )
+        }
+
+        // Invalid callbacks must NOT report buffered = true.
+        val invalidDetector = RangeStartOrderDetector("Hello world")
+        val invalidOutcome = invalidDetector.onRangeStartWithStatus(-1, 0, 5)
+        assertEquals(emptyList<BridgeEvent.RangeStart>(), invalidOutcome.events)
+        assertFalse(invalidOutcome.buffered)
+    }
+
+    @Test
+    fun `UtteranceSession atomically orders onRangeStartAndEnqueue before flushAndEnqueueTerminal`() {
+        // Direct ordering: ambiguous callbacks buffered, flushed before Done, post-Done ignored.
+        val session = UtteranceSession(rawText = "Read this it works well.")
+        val bufferedOutcome = session.onRangeStartAndEnqueue(10, 12, 18)
+        assertTrue(bufferedOutcome.events.isEmpty())
+        assertTrue(bufferedOutcome.buffered)
+        assertTrue(session.queue.isEmpty())
+
+        session.flushAndEnqueueTerminal(BridgeEvent.Done)
+        val postTerminalOutcome = session.onRangeStartAndEnqueue(0, 4, 4800)
+        assertTrue(postTerminalOutcome.events.isEmpty())
+        assertFalse(postTerminalOutcome.buffered)
+
+        val drained = mutableListOf<BridgeEvent>()
+        session.queue.drainTo(drained)
+        assertEquals(
+            listOf(
+                BridgeEvent.RangeStart(markerInFrames = 18, start = 10, end = 12),
+                BridgeEvent.Done,
+            ),
+            drained,
+        )
+
+        // Concurrent race: RangeStart producer vs Done terminal flusher must never enqueue RangeStart after Done.
+        val text = "word ".repeat(200)
+        repeat(250) {
+            val raceSession = UtteranceSession(rawText = text)
+            val startGate = CountDownLatch(1)
+            val tRange = Thread {
+                startGate.await()
+                for (w in 0 until 20) {
+                    val s = w * 5
+                    raceSession.onRangeStartAndEnqueue(s, s + 4, (w + 1) * 4800)
+                }
+            }
+            val tDone = Thread {
+                startGate.await()
+                raceSession.flushAndEnqueueTerminal(BridgeEvent.Done)
+            }
+            tRange.start()
+            tDone.start()
+            startGate.countDown()
+            tRange.join(5_000)
+            tDone.join(5_000)
+
+            val events = mutableListOf<BridgeEvent>()
+            raceSession.queue.drainTo(events)
+            val doneIndex = events.indexOf(BridgeEvent.Done)
+            assertTrue("Expected Done in queue", doneIndex >= 0)
+            for (i in (doneIndex + 1) until events.size) {
+                assertFalse(
+                    "RangeStart enqueued after Done: $events",
+                    events[i] is BridgeEvent.RangeStart,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `driveSynthesisEvents flushes orderDetector events on cancel`() {
+        val session = UtteranceSession(rawText = "Read this it works well.")
+        val queue = session.queue
+        queue.offer(BridgeEvent.RangeStart(markerInFrames = 100, start = 0, end = 4))
+        queue.offer(BridgeEvent.BeginSynthesis(24_000, AudioFormat.ENCODING_PCM_16BIT, 1))
+        // Ambiguous callback buffered inside orderDetector
+        assertTrue(session.onRangeStartAndEnqueue(10, 12, 18).buffered)
+
+        var checkCount = 0
+        val sink = RecordingSink(maxBufferSize = 8192)
+        GoogleTtsPcmBridge.driveSynthesisEvents(
+            queue = queue,
+            sink = sink,
+            isCancelled = {
+                // Allow RangeStart + BeginSynthesis to be processed, then cancel before Done arrives
+                checkCount++ >= 2
+            },
+            onCancelEngine = {},
+            flushOrderDetector = { session.flushOrderDetector() },
+        )
+
+        assertEquals(
+            listOf(
+                Triple(100, 0, 4),
+                Triple(18, 10, 12),
+            ),
+            sink.rangeStarts,
+        )
+        assertEquals(1, sink.doneCount)
     }
 
     private class FakeBridgeTtsHandle(

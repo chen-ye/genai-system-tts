@@ -100,12 +100,338 @@ internal enum class RangeStartOrder {
     AOSP_SWAPPED,
 }
 
-internal data class UtteranceSession(
-    val textLength: Int,
+internal data class RawRangeStart(
+    val arg0: Int,
+    val arg1: Int,
+    val arg2: Int,
+)
+
+internal class RangeStartOrderDetector(
+    private val rawText: String,
+) {
+    private val lock = Any()
+    private val buffered = mutableListOf<RawRangeStart>()
+
+    @Volatile
+    var detectedOrder: RangeStartOrder? = null
+        private set
+
+    fun onRangeStart(arg0: Int, arg1: Int, arg2: Int): List<BridgeEvent.RangeStart> =
+        onRangeStartWithStatus(arg0, arg1, arg2).events
+
+    internal data class DetectionOutcome(
+        val events: List<BridgeEvent.RangeStart>,
+        val buffered: Boolean,
+    )
+
+    internal fun onRangeStartWithStatus(arg0: Int, arg1: Int, arg2: Int): DetectionOutcome = synchronized(lock) {
+        val textLength = rawText.length
+        if (textLength <= 0) return DetectionOutcome(emptyList(), buffered = false)
+
+        val standardValid = arg0 in 0 until arg1 && arg1 <= textLength && arg2 >= 0
+        val swappedValid = arg1 in 0 until arg2 && arg2 <= textLength && arg0 >= 0
+
+        val locked = detectedOrder
+        if (locked != null) {
+            val resolved = toRangeStart(arg0, arg1, arg2, locked, textLength)
+            return DetectionOutcome(
+                events = if (resolved != null) listOf(resolved) else emptyList(),
+                buffered = false,
+            )
+        }
+
+        if (!standardValid && !swappedValid) {
+            return DetectionOutcome(emptyList(), buffered = false)
+        }
+
+        if (standardValid && !swappedValid) {
+            detectedOrder = RangeStartOrder.STANDARD
+            return DetectionOutcome(
+                events = flushBufferedLocked(RangeStartOrder.STANDARD, RawRangeStart(arg0, arg1, arg2)),
+                buffered = false,
+            )
+        }
+
+        if (swappedValid && !standardValid) {
+            detectedOrder = RangeStartOrder.AOSP_SWAPPED
+            return DetectionOutcome(
+                events = flushBufferedLocked(RangeStartOrder.AOSP_SWAPPED, RawRangeStart(arg0, arg1, arg2)),
+                buffered = false,
+            )
+        }
+
+        buffered.add(RawRangeStart(arg0, arg1, arg2))
+        val inferred = inferOrderFromBufferLocked()
+        if (inferred != null) {
+            detectedOrder = inferred
+            return DetectionOutcome(
+                events = flushBufferedLocked(inferred, extra = null),
+                buffered = false,
+            )
+        }
+        if (buffered.size >= MAX_BUFFERED_AMBIGUOUS) {
+            val fallback = resolveByWordBoundariesLocked()
+            detectedOrder = fallback
+            return DetectionOutcome(
+                events = flushBufferedLocked(fallback, extra = null),
+                buffered = false,
+            )
+        }
+        DetectionOutcome(emptyList(), buffered = true)
+    }
+
+    fun flush(): List<BridgeEvent.RangeStart> = synchronized(lock) {
+        if (buffered.isEmpty()) return emptyList()
+        val order = detectedOrder ?: resolveByWordBoundariesLocked().also { detectedOrder = it }
+        flushBufferedLocked(order, extra = null)
+    }
+
+    private fun flushBufferedLocked(
+        order: RangeStartOrder,
+        extra: RawRangeStart?,
+    ): List<BridgeEvent.RangeStart> {
+        val textLength = rawText.length
+        val out = ArrayList<BridgeEvent.RangeStart>(buffered.size + if (extra != null) 1 else 0)
+        for (raw in buffered) {
+            toRangeStart(raw.arg0, raw.arg1, raw.arg2, order, textLength)?.let { out.add(it) }
+        }
+        buffered.clear()
+        if (extra != null) {
+            toRangeStart(extra.arg0, extra.arg1, extra.arg2, order, textLength)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun inferOrderFromBufferLocked(): RangeStartOrder? {
+        if (buffered.size < 2) return null
+
+        var allStdMonotonic = true
+        var allSwapMonotonic = true
+        var stdJumpProof = false
+        var swapJumpProof = false
+
+        for (i in 1 until buffered.size) {
+            val prev = buffered[i - 1]
+            val curr = buffered[i]
+
+            if (curr.arg0 < prev.arg0 || curr.arg2 < prev.arg2) {
+                allStdMonotonic = false
+            }
+            if (curr.arg1 < prev.arg1 || curr.arg0 < prev.arg0) {
+                allSwapMonotonic = false
+            }
+
+            val stdFrameJump = curr.arg2 - prev.arg2
+            val stdTextGap = curr.arg0 - prev.arg1
+            val swapFrameJump = curr.arg0 - prev.arg0
+            val swapTextGap = curr.arg1 - prev.arg2
+
+            if (stdFrameJump >= FRAME_JUMP_DISAMBIGUATION_THRESHOLD &&
+                stdTextGap in 0..MAX_ADJACENT_TEXT_GAP &&
+                swapFrameJump in 0..MAX_ADJACENT_TEXT_GAP
+            ) {
+                stdJumpProof = true
+            }
+            if (swapFrameJump >= FRAME_JUMP_DISAMBIGUATION_THRESHOLD &&
+                swapTextGap in 0..MAX_ADJACENT_TEXT_GAP &&
+                stdFrameJump in 0..MAX_ADJACENT_TEXT_GAP
+            ) {
+                swapJumpProof = true
+            }
+        }
+
+        if (allStdMonotonic && !allSwapMonotonic) return RangeStartOrder.STANDARD
+        if (allSwapMonotonic && !allStdMonotonic) return RangeStartOrder.AOSP_SWAPPED
+        if (stdJumpProof && !swapJumpProof) return RangeStartOrder.STANDARD
+        if (swapJumpProof && !stdJumpProof) return RangeStartOrder.AOSP_SWAPPED
+        return null
+    }
+
+    private fun resolveByWordBoundariesLocked(): RangeStartOrder {
+        var stdScore = 0
+        var swapScore = 0
+        for (i in buffered.indices) {
+            val curr = buffered[i]
+            stdScore += wordBoundaryScore(curr.arg0, curr.arg1)
+            swapScore += wordBoundaryScore(curr.arg1, curr.arg2)
+            if (i > 0) {
+                val prev = buffered[i - 1]
+                stdScore += progressionScore(prev.arg0, prev.arg1, curr.arg0, curr.arg1)
+                swapScore += progressionScore(prev.arg1, prev.arg2, curr.arg1, curr.arg2)
+            }
+        }
+        return if (swapScore > stdScore) {
+            RangeStartOrder.AOSP_SWAPPED
+        } else {
+            RangeStartOrder.STANDARD
+        }
+    }
+
+    private fun wordBoundaryScore(start: Int, end: Int): Int {
+        if (start !in 0 until end || end > rawText.length) return -100
+        var score = 0
+        val startsAtWordBoundary = start == 0 || !rawText[start - 1].isLetterOrDigit()
+        val endsAtWordBoundary = end == rawText.length || !rawText[end].isLetterOrDigit()
+        val startsNonWhitespace = !rawText[start].isWhitespace()
+        val endsNonWhitespace = !rawText[end - 1].isWhitespace()
+        if (startsAtWordBoundary && startsNonWhitespace) {
+            score += 3
+        } else if (startsAtWordBoundary) {
+            score += 1
+        }
+        if (endsAtWordBoundary && endsNonWhitespace) {
+            score += 3
+        } else if (endsAtWordBoundary) {
+            score += 1
+        }
+        val hasInternalWhitespace = (start until end).any { rawText[it].isWhitespace() }
+        if (!hasInternalWhitespace) score += 2
+        if (!startsNonWhitespace || !endsNonWhitespace) score -= 2
+        return score
+    }
+
+    private fun progressionScore(
+        prevStart: Int,
+        prevEnd: Int,
+        currStart: Int,
+        currEnd: Int,
+    ): Int {
+        if (currStart < prevStart || currEnd < prevEnd) return -4
+        if (currStart < prevEnd) return -3
+        return if (currStart - prevEnd <= MAX_ADJACENT_TEXT_GAP) 2 else 0
+    }
+
+    companion object {
+        private const val MAX_BUFFERED_AMBIGUOUS = 16
+        private const val FRAME_JUMP_DISAMBIGUATION_THRESHOLD = 240
+        private const val MAX_ADJACENT_TEXT_GAP = 32
+
+        internal fun toRangeStart(
+            arg0: Int,
+            arg1: Int,
+            arg2: Int,
+            order: RangeStartOrder,
+            textLength: Int,
+        ): BridgeEvent.RangeStart? = when (order) {
+            RangeStartOrder.STANDARD -> {
+                if (arg0 in 0 until arg1 && arg1 <= textLength && arg2 >= 0) {
+                    BridgeEvent.RangeStart(markerInFrames = arg2, start = arg0, end = arg1)
+                } else {
+                    null
+                }
+            }
+            RangeStartOrder.AOSP_SWAPPED -> {
+                if (arg1 in 0 until arg2 && arg2 <= textLength && arg0 >= 0) {
+                    BridgeEvent.RangeStart(markerInFrames = arg0, start = arg1, end = arg2)
+                } else {
+                    null
+                }
+            }
+        }
+    }
+}
+
+internal class UtteranceSession(
+    val rawText: String,
     val queue: LinkedBlockingQueue<BridgeEvent> = LinkedBlockingQueue(),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
-    @Volatile var detectedRangeStartOrder: RangeStartOrder? = null,
-)
+    val orderDetector: RangeStartOrderDetector = RangeStartOrderDetector(rawText),
+) {
+    private val sessionLock = Any()
+    private var terminalEnqueued = false
+
+    val textLength: Int
+        get() = rawText.length
+
+    val detectedRangeStartOrder: RangeStartOrder?
+        get() = orderDetector.detectedOrder
+
+    fun onRangeStartAndEnqueue(arg0: Int, arg1: Int, arg2: Int): RangeStartOrderDetector.DetectionOutcome {
+        return synchronized(sessionLock) {
+            if (cancelled.get() || terminalEnqueued) {
+                return@synchronized RangeStartOrderDetector.DetectionOutcome(emptyList(), buffered = false)
+            }
+            val outcome = orderDetector.onRangeStartWithStatus(arg0, arg1, arg2)
+            for (event in outcome.events) {
+                queue.offer(event)
+            }
+            outcome
+        }
+    }
+
+    fun flushAndEnqueueTerminal(terminalEvent: BridgeEvent) {
+        synchronized(sessionLock) {
+            if (!cancelled.get() && !terminalEnqueued) {
+                for (event in orderDetector.flush()) {
+                    queue.offer(event)
+                }
+            }
+            terminalEnqueued = true
+            queue.offer(terminalEvent)
+        }
+    }
+
+    fun flushOrderDetector(): List<BridgeEvent.RangeStart> = synchronized(sessionLock) {
+        orderDetector.flush()
+    }
+}
+
+internal class EngineVoiceCache<V : Any>(
+    private val fetchVoices: () -> Set<V>,
+    private val nameOf: (V) -> String,
+) {
+    internal data class LookupResult<V : Any>(
+        val voices: Set<V>,
+        val fromCache: Boolean,
+    )
+
+    private val lock = Any()
+    private var cachedVoices: Set<V>? = null
+    private var voicesByName: Map<String, V>? = null
+    private var generation: Long = 0L
+
+    fun getVoices(forceRefresh: Boolean = false): Set<V> = getVoicesWithHit(forceRefresh).voices
+
+    fun getVoicesWithHit(forceRefresh: Boolean = false): LookupResult<V> {
+        val startGen = synchronized(lock) {
+            val cached = cachedVoices
+            if (!forceRefresh && cached != null) {
+                return LookupResult(cached, fromCache = true)
+            }
+            generation
+        }
+
+        val fresh = runCatching { fetchVoices() }.getOrNull()
+            ?: return LookupResult(emptySet(), fromCache = false)
+
+        synchronized(lock) {
+            if (generation == startGen) {
+                cachedVoices = fresh
+                voicesByName = fresh.associateBy(nameOf)
+            }
+        }
+        return LookupResult(fresh, fromCache = false)
+    }
+
+    fun findVoice(voiceName: String): V? {
+        val cached = synchronized(lock) {
+            voicesByName?.get(voiceName)
+        }
+        if (cached != null) return cached
+        val refreshed = getVoices(forceRefresh = true)
+        return synchronized(lock) {
+            voicesByName?.get(voiceName) ?: refreshed.firstOrNull { nameOf(it) == voiceName }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            generation++
+            cachedVoices = null
+            voicesByName = null
+        }
+    }
+}
 
 internal interface BridgeTtsHandle {
     fun bindVoice(voiceName: String): Boolean
@@ -130,19 +456,37 @@ internal sealed interface SynthesisAttemptResult {
 internal class StarRangeAdjuster(
     voiceName: String?,
     initialSampleRateHz: Int = GoogleTtsPcmBridge.DEFAULT_SAMPLE_RATE_HZ,
-    private val silenceThreshold: Int = DEFAULT_SILENCE_THRESHOLD,
+    private val rmsThreshold: Double = DEFAULT_RMS_THRESHOLD,
 ) {
+    private data class PendingBucket(
+        val bucketFrame: Long,
+        val events: MutableList<BridgeEvent.RangeStart> = mutableListOf(),
+    )
+
     val isEnabled: Boolean = isStarVoice(voiceName)
     private var sampleRateHz: Int = initialSampleRateHz.coerceAtLeast(1)
     var streamedFrames: Long = 0L
         private set
     var firstActiveFrame: Long? = null
         private set
-    private var firstQuantizedAtStepHandled: Boolean = false
+
+    private var windowStartFrame: Long = 0L
+    private var windowFrameCount: Int = 0
+    private var windowSumSq: Double = 0.0
+
+    private val onsetBuffer = mutableListOf<BridgeEvent.RangeStart>()
+    private var currentBucket: PendingBucket? = null
+    private var prevBucketEnd: Long? = null
     private var lastEmittedFrame: Long? = null
 
     val stepFrames: Int
         get() = (sampleRateHz / 5).coerceAtLeast(1)
+
+    val rmsWindowFrames: Int
+        get() = (sampleRateHz / 100).coerceAtLeast(1)
+
+    val maxOnsetBufferFrames: Long
+        get() = maxOf(stepFrames.toLong() * 2L, (sampleRateHz / 2).toLong())
 
     fun updateSampleRate(sampleRateInHz: Int) {
         if (sampleRateInHz > 0) {
@@ -164,71 +508,212 @@ internal class StarRangeAdjuster(
         if (frameCount <= 0) return
 
         if (isEnabled && firstActiveFrame == null) {
-            val activeOffset = findFirstActiveFrameOffset(
+            scanRmsOnset(
                 buffer = buffer,
                 offset = offset,
                 frameCount = frameCount,
                 audioFormat = audioFormat,
                 channels = channels,
-                silenceThreshold = silenceThreshold,
             )
-            if (activeOffset >= 0) {
-                firstActiveFrame = streamedFrames + activeOffset.toLong()
-            }
         }
         streamedFrames += frameCount.toLong()
     }
 
     fun shouldBufferForOnset(): Boolean =
-        isEnabled && firstActiveFrame == null && streamedFrames < stepFrames.toLong()
+        isEnabled && firstActiveFrame == null && streamedFrames < maxOnsetBufferFrames
 
-    fun adjustRangeStart(event: BridgeEvent.RangeStart): BridgeEvent.RangeStart {
-        if (!isEnabled) return event
-        val adjustedMarker = adjustMarker(event.markerInFrames)
-        return if (adjustedMarker == event.markerInFrames) {
-            event
-        } else {
-            event.copy(markerInFrames = adjustedMarker)
+    fun isGridMarker(markerInFrames: Int): Boolean {
+        if (markerInFrames < 0) return false
+        val step = stepFrames.toLong()
+        val marker = markerInFrames.toLong()
+        if (marker < step - QUANTIZATION_TOLERANCE_FRAMES) return false
+        val nearestMultiple = bucketFrameFor(marker, step)
+        return kotlin.math.abs(marker - nearestMultiple) <= QUANTIZATION_TOLERANCE_FRAMES
+    }
+
+    fun submitRangeStart(event: BridgeEvent.RangeStart): List<BridgeEvent.RangeStart> {
+        if (!isEnabled) return listOf(event)
+
+        if (shouldBufferForOnset()) {
+            if (!isGridMarker(event.markerInFrames) && onsetBuffer.isEmpty() && currentBucket == null) {
+                lastEmittedFrame = maxOf(lastEmittedFrame ?: 0L, event.markerInFrames.toLong())
+                return listOf(event)
+            }
+            onsetBuffer.add(event)
+            return emptyList()
+        }
+
+        val out = mutableListOf<BridgeEvent.RangeStart>()
+        if (onsetBuffer.isNotEmpty()) {
+            for (buffered in onsetBuffer) {
+                processAfterOnset(buffered, out)
+            }
+            onsetBuffer.clear()
+        }
+        processAfterOnset(event, out)
+        return out
+    }
+
+    fun drainReady(): List<BridgeEvent.RangeStart> {
+        if (!isEnabled || shouldBufferForOnset() || onsetBuffer.isEmpty()) return emptyList()
+        val out = mutableListOf<BridgeEvent.RangeStart>()
+        for (buffered in onsetBuffer) {
+            processAfterOnset(buffered, out)
+        }
+        onsetBuffer.clear()
+        return out
+    }
+
+    fun flush(): List<BridgeEvent.RangeStart> {
+        if (!isEnabled) return emptyList()
+        val out = mutableListOf<BridgeEvent.RangeStart>()
+        if (onsetBuffer.isNotEmpty()) {
+            for (buffered in onsetBuffer) {
+                processAfterOnset(buffered, out)
+            }
+            onsetBuffer.clear()
+        }
+        currentBucket?.let { bucket ->
+            emitBucket(bucket, out)
+            currentBucket = null
+        }
+        return out
+    }
+
+    private fun processAfterOnset(
+        event: BridgeEvent.RangeStart,
+        out: MutableList<BridgeEvent.RangeStart>,
+    ) {
+        if (!isGridMarker(event.markerInFrames)) {
+            currentBucket?.let { bucket ->
+                emitBucket(bucket, out)
+                currentBucket = null
+            }
+            val marker = event.markerInFrames.toLong()
+            val floor = lastEmittedFrame
+            val emitted = if (floor != null && prevBucketEnd != null && marker <= floor) {
+                floor + 1L
+            } else {
+                marker
+            }
+            lastEmittedFrame = maxOf(floor ?: 0L, emitted)
+            val clampedInt = emitted.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            out.add(if (clampedInt == event.markerInFrames) event else event.copy(markerInFrames = clampedInt))
+            return
+        }
+
+        val step = stepFrames.toLong()
+        val bucketFrame = bucketFrameFor(event.markerInFrames.toLong(), step)
+        val existing = currentBucket
+        when {
+            existing == null -> {
+                currentBucket = PendingBucket(bucketFrame = bucketFrame, events = mutableListOf(event))
+            }
+            bucketFrame == existing.bucketFrame -> {
+                existing.events.add(event)
+            }
+            bucketFrame > existing.bucketFrame -> {
+                emitBucket(existing, out)
+                currentBucket = PendingBucket(bucketFrame = bucketFrame, events = mutableListOf(event))
+            }
+            else -> {
+                existing.events.add(event)
+            }
         }
     }
 
-    fun adjustMarker(markerInFrames: Int): Int {
-        if (!isEnabled || markerInFrames < 0) return markerInFrames
+    private fun emitBucket(
+        bucket: PendingBucket,
+        out: MutableList<BridgeEvent.RangeStart>,
+    ) {
+        val events = bucket.events
+        val n = events.size
+        if (n == 0) return
+
         val step = stepFrames.toLong()
-        val marker = markerInFrames.toLong()
-        if (marker < step - QUANTIZATION_TOLERANCE_FRAMES) {
-            lastEmittedFrame = maxOf(lastEmittedFrame ?: 0L, marker)
-            return markerInFrames
-        }
-        val k = (marker + step / 2L) / step
-        val nearestMultiple = k * step
-        if (kotlin.math.abs(marker - nearestMultiple) > QUANTIZATION_TOLERANCE_FRAMES) {
-            lastEmittedFrame = maxOf(lastEmittedFrame ?: 0L, marker)
-            return markerInFrames
+        val bucketEnd = bucket.bucketFrame
+        val rawBucketStart = if (prevBucketEnd == null) {
+            val bucketFloor = (bucketEnd - step).coerceAtLeast(0L)
+            val baseStart = firstActiveFrame?.coerceAtLeast(bucketFloor) ?: (bucketEnd - step / 2L).coerceAtLeast(0L)
+            val maxStart = (bucketEnd - n.toLong()).coerceAtLeast(0L)
+            baseStart.coerceIn(0L, maxStart)
+        } else {
+            maxOf(prevBucketEnd!!, bucketEnd - step)
         }
 
-        val halfStep = step / 2L
-        val activeFrame = firstActiveFrame
-        val floorFrame = lastEmittedFrame ?: 0L
-        val target = if (!firstQuantizedAtStepHandled && nearestMultiple == step) {
-            firstQuantizedAtStepHandled = true
-            val onsetOrCentered = if (activeFrame != null && activeFrame < marker) {
-                activeFrame
-            } else {
-                (marker - halfStep).coerceAtLeast(0L)
-            }
-            onsetOrCentered.coerceAtLeast(floorFrame)
+        val floor = lastEmittedFrame?.let { it + 1L } ?: 0L
+        val bucketStart = if (floor < bucketEnd) {
+            val maxStart = (bucketEnd - n.toLong()).coerceAtLeast(floor)
+            maxOf(rawBucketStart, floor).coerceAtMost(maxStart)
         } else {
-            val centered = (marker - halfStep).coerceAtLeast(0L)
-            val clampedActiveFrame = activeFrame?.let { minOf(it, marker) } ?: 0L
-            maxOf(centered, clampedActiveFrame, floorFrame)
+            floor
         }
-        lastEmittedFrame = target
-        return target.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+        val span = (bucketEnd - bucketStart).coerceAtLeast(0L)
+        var totalWeight = 0L
+        val weights = LongArray(n)
+        for (i in 0 until n) {
+            val w = (events[i].end - events[i].start).coerceAtLeast(1).toLong()
+            weights[i] = w
+            totalWeight += w
+        }
+        val safeTotalWeight = totalWeight.coerceAtLeast(1L)
+
+        var cumWeight = 0L
+        var prevWordFrame: Long? = null
+        for (i in 0 until n) {
+            val rawFrame = bucketStart + (cumWeight * span) / safeTotalWeight
+            val minAllowed = prevWordFrame?.let { it + 1L } ?: bucketStart
+            val maxAllowed = bucketEnd - (n - i).toLong()
+            val frame = if (minAllowed <= maxAllowed) {
+                rawFrame.coerceIn(minAllowed, maxAllowed)
+            } else {
+                minAllowed
+            }
+            val frameInt = frame.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val ev = events[i]
+            out.add(if (frameInt == ev.markerInFrames) ev else ev.copy(markerInFrames = frameInt))
+            prevWordFrame = frame
+            cumWeight += weights[i]
+        }
+
+        prevBucketEnd = maxOf(prevBucketEnd ?: 0L, bucketEnd)
+        lastEmittedFrame = prevWordFrame
+    }
+
+    private fun scanRmsOnset(
+        buffer: ByteArray,
+        offset: Int,
+        frameCount: Int,
+        audioFormat: Int,
+        channels: Int,
+    ) {
+        val windowFrames = rmsWindowFrames
+        for (f in 0 until frameCount) {
+            val framePeakSq = maxNormalizedSampleSquare(
+                buffer = buffer,
+                offset = offset,
+                frameIndex = f,
+                audioFormat = audioFormat,
+                channels = channels,
+            )
+            windowSumSq += framePeakSq
+            windowFrameCount++
+            if (windowFrameCount >= windowFrames) {
+                val rms = kotlin.math.sqrt(windowSumSq / windowFrameCount.toDouble())
+                if (rms > rmsThreshold) {
+                    firstActiveFrame = windowStartFrame
+                    return
+                }
+                windowStartFrame += windowFrameCount.toLong()
+                windowFrameCount = 0
+                windowSumSq = 0.0
+            }
+        }
     }
 
     companion object {
-        const val DEFAULT_SILENCE_THRESHOLD = 130
+        const val DEFAULT_RMS_THRESHOLD = 0.00398
         private const val QUANTIZATION_TOLERANCE_FRAMES = 2L
 
         fun isStarVoice(voiceName: String?): Boolean {
@@ -237,62 +722,61 @@ internal class StarRangeAdjuster(
                 MlKitVoiceRepository.extractStarToken(voiceName) != null
         }
 
-        private fun findFirstActiveFrameOffset(
+        private fun bucketFrameFor(marker: Long, step: Long): Long =
+            ((marker + step / 2L) / step) * step
+
+        private fun maxNormalizedSampleSquare(
             buffer: ByteArray,
             offset: Int,
-            frameCount: Int,
+            frameIndex: Int,
             audioFormat: Int,
             channels: Int,
-            silenceThreshold: Int,
-        ): Int {
+        ): Double {
+            var maxSq = 0.0
             when (audioFormat) {
                 AudioFormat.ENCODING_PCM_8BIT -> {
-                    for (f in 0 until frameCount) {
-                        val frameOffset = offset + f * channels
-                        for (ch in 0 until channels) {
-                            val unsignedSample = buffer[frameOffset + ch].toInt() and 0xFF
-                            if (kotlin.math.abs(unsignedSample - 128) * 256 >= silenceThreshold) {
-                                return f
-                            }
-                        }
+                    val frameOffset = offset + frameIndex * channels
+                    for (ch in 0 until channels) {
+                        val unsignedSample = buffer[frameOffset + ch].toInt() and 0xFF
+                        val norm = (unsignedSample - 128) / 128.0
+                        val sq = norm * norm
+                        if (sq > maxSq) maxSq = sq
                     }
                 }
                 AudioFormat.ENCODING_PCM_FLOAT -> {
                     val bytesPerSample = 4
                     val bpf = bytesPerSample * channels
-                    for (f in 0 until frameCount) {
-                        val frameOffset = offset + f * bpf
-                        for (ch in 0 until channels) {
-                            val sOff = frameOffset + ch * bytesPerSample
-                            val bits = (buffer[sOff].toInt() and 0xFF) or
-                                ((buffer[sOff + 1].toInt() and 0xFF) shl 8) or
-                                ((buffer[sOff + 2].toInt() and 0xFF) shl 16) or
-                                ((buffer[sOff + 3].toInt() and 0xFF) shl 24)
-                            val sample = Float.fromBits(bits)
-                            if (sample.isFinite() && kotlin.math.abs(sample) * 32_768f >= silenceThreshold) {
-                                return f
-                            }
+                    val frameOffset = offset + frameIndex * bpf
+                    for (ch in 0 until channels) {
+                        val sOff = frameOffset + ch * bytesPerSample
+                        val bits = (buffer[sOff].toInt() and 0xFF) or
+                            ((buffer[sOff + 1].toInt() and 0xFF) shl 8) or
+                            ((buffer[sOff + 2].toInt() and 0xFF) shl 16) or
+                            ((buffer[sOff + 3].toInt() and 0xFF) shl 24)
+                        val sample = Float.fromBits(bits)
+                        if (sample.isFinite()) {
+                            val norm = sample.toDouble()
+                            val sq = norm * norm
+                            if (sq > maxSq) maxSq = sq
                         }
                     }
                 }
                 else -> {
                     val bytesPerSample = 2
                     val bpf = bytesPerSample * channels
-                    for (f in 0 until frameCount) {
-                        val frameOffset = offset + f * bpf
-                        for (ch in 0 until channels) {
-                            val sOff = frameOffset + ch * bytesPerSample
-                            val lo = buffer[sOff].toInt() and 0xFF
-                            val hi = buffer[sOff + 1].toInt()
-                            val sample = (hi shl 8) or lo
-                            if (kotlin.math.abs(sample) >= silenceThreshold) {
-                                return f
-                            }
-                        }
+                    val frameOffset = offset + frameIndex * bpf
+                    for (ch in 0 until channels) {
+                        val sOff = frameOffset + ch * bytesPerSample
+                        val lo = buffer[sOff].toInt() and 0xFF
+                        val hi = buffer[sOff + 1].toInt()
+                        val sample = (hi shl 8) or lo
+                        val norm = sample / 32_768.0
+                        val sq = norm * norm
+                        if (sq > maxSq) maxSq = sq
                     }
                 }
             }
-            return -1
+            return maxSq
         }
     }
 }
@@ -374,7 +858,7 @@ class GoogleTtsPcmBridge(
 ) {
     private val initLock = Any()
     @Volatile
-    private var tts: TextToSpeech? = null
+    private var activeHandle: AndroidBridgeTtsHandle? = null
     @Volatile
     private var initialized = false
     @Volatile
@@ -386,10 +870,17 @@ class GoogleTtsPcmBridge(
     private class AndroidBridgeTtsHandle(
         val engine: TextToSpeech,
     ) : BridgeTtsHandle {
+        val voiceCache = EngineVoiceCache<Voice>(
+            fetchVoices = { engine.voices.orEmpty() },
+            nameOf = { it.name },
+        )
+
+        fun clearVoiceCache() {
+            voiceCache.clear()
+        }
+
         override fun bindVoice(voiceName: String): Boolean {
-            val voice = runCatching {
-                engine.voices.orEmpty().firstOrNull { it.name == voiceName }
-            }.getOrNull() ?: return false
+            val voice = voiceCache.findVoice(voiceName) ?: return false
             return runCatching { engine.setVoice(voice) }.getOrDefault(TextToSpeech.ERROR) == TextToSpeech.SUCCESS
         }
 
@@ -444,48 +935,58 @@ class GoogleTtsPcmBridge(
 
         override fun onRangeStart(utteranceId: String, start: Int, end: Int, frame: Int) {
             val session = activeUtterances[utteranceId] ?: return
-            if (session.cancelled.get()) return
-            val event = normalizeRangeStart(
-                session = session,
-                start = start,
-                end = end,
-                frame = frame,
-            ) ?: return
-            bridgeLog {
-                Log.d(
-                    TAG,
-                    "onRangeStart id=$utteranceId raw=($start,$end,$frame) -> " +
-                        "marker=${event.markerInFrames} span=${event.start}..${event.end}",
-                )
+            val outcome = session.onRangeStartAndEnqueue(start, end, frame)
+            if (outcome.events.isEmpty()) {
+                if (outcome.buffered) {
+                    bridgeLog {
+                        Log.d(
+                            TAG,
+                            "onRangeStart id=$utteranceId raw=($start,$end,$frame) -> buffered pending order",
+                        )
+                    }
+                }
+                return
             }
-            session.queue.offer(event)
+            for (event in outcome.events) {
+                bridgeLog {
+                    Log.d(
+                        TAG,
+                        "onRangeStart id=$utteranceId raw=($start,$end,$frame) -> " +
+                            "marker=${event.markerInFrames} span=${event.start}..${event.end}",
+                    )
+                }
+            }
         }
 
         override fun onDone(utteranceId: String) {
             bridgeLog { Log.d(TAG, "onDone id=$utteranceId") }
-            activeUtterances[utteranceId]?.queue?.offer(BridgeEvent.Done)
+            val session = activeUtterances[utteranceId] ?: return
+            session.flushAndEnqueueTerminal(BridgeEvent.Done)
         }
 
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String) {
             bridgeWarn("onError(legacy) id=$utteranceId")
-            activeUtterances[utteranceId]?.queue?.offer(BridgeEvent.Error(TextToSpeech.ERROR_SYNTHESIS))
+            val session = activeUtterances[utteranceId] ?: return
+            session.flushAndEnqueueTerminal(BridgeEvent.Error(TextToSpeech.ERROR_SYNTHESIS))
         }
 
         override fun onError(utteranceId: String, errorCode: Int) {
             bridgeWarn("onError id=$utteranceId code=$errorCode")
-            activeUtterances[utteranceId]?.queue?.offer(BridgeEvent.Error(errorCode))
+            val session = activeUtterances[utteranceId] ?: return
+            session.flushAndEnqueueTerminal(BridgeEvent.Error(errorCode))
         }
 
         override fun onStop(utteranceId: String, interrupted: Boolean) {
             bridgeWarn("onStop id=$utteranceId interrupted=$interrupted")
-            activeUtterances[utteranceId]?.queue?.offer(BridgeEvent.Stopped)
+            val session = activeUtterances[utteranceId] ?: return
+            session.flushAndEnqueueTerminal(BridgeEvent.Stopped)
         }
     }
 
-    private fun ensureTts(): TextToSpeech? = synchronized(initLock) {
+    private fun ensureTtsHandle(): AndroidBridgeTtsHandle? = synchronized(initLock) {
         if (shutdownFlag) return null
-        tts?.takeIf { initialized }?.let { return it }
+        activeHandle?.takeIf { initialized }?.let { return it }
 
         val startMs = System.currentTimeMillis()
         val latch = CountDownLatch(1)
@@ -509,35 +1010,30 @@ class GoogleTtsPcmBridge(
         }
 
         created.setOnUtteranceProgressListener(progressListener)
-        tts = created
+        val handle = AndroidBridgeTtsHandle(created)
+        activeHandle = handle
         initialized = true
         bridgeLog { Log.i(TAG, "ensureTts initialized in ${System.currentTimeMillis() - startMs}ms") }
-        return created
+        return handle
     }
 
     private fun invalidateTts(deadEngine: TextToSpeech?) {
         synchronized(initLock) {
-            val current = tts
-            if (deadEngine == null || current === deadEngine) {
-                tts = null
+            val current = activeHandle
+            if (deadEngine == null || current?.engine === deadEngine) {
+                activeHandle = null
                 initialized = false
-                runCatching { current?.shutdown() }.let { }
+                current?.clearVoiceCache()
+                runCatching { current?.engine?.shutdown() }.let { }
                 bridgeWarn("Invalidated Google TextToSpeech client")
             }
         }
     }
 
     fun queryGoogleVoices(): List<GoogleVoiceCandidate> {
-        val engine = ensureTts() ?: return emptyList()
+        val handle = ensureTtsHandle() ?: return emptyList()
         return runCatching {
-            engine.voices.orEmpty().map { voice ->
-                GoogleVoiceCandidate(
-                    name = voice.name,
-                    locale = voice.locale,
-                    isNetworkConnectionRequired = voice.isNetworkConnectionRequired,
-                    features = voice.features ?: emptySet(),
-                )
-            }
+            handle.voiceCache.getVoices(forceRefresh = true).map { it.toCandidate() }
         }.getOrDefault(emptyList())
     }
 
@@ -580,61 +1076,47 @@ class GoogleTtsPcmBridge(
             return
         }
 
-        var engine = ensureTts()
-        if (engine == null) {
+        var handle = ensureTtsHandle()
+        if (handle == null) {
             finishError(TextToSpeech.ERROR_SERVICE)
             return
         }
 
-        var rawVoices: Set<Voice> = runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
-        if (rawVoices.isEmpty()) {
+        if (handle.voiceCache.getVoices(forceRefresh = false).isEmpty()) {
             bridgeWarn("Google TTS returned 0 voices; rebinding client once")
-            invalidateTts(engine)
-            engine = ensureTts()
-            if (engine == null) {
+            invalidateTts(handle.engine)
+            handle = ensureTtsHandle()
+            if (handle == null) {
                 finishError(TextToSpeech.ERROR_SERVICE)
                 return
             }
-            rawVoices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
         }
 
-        val candidates = rawVoices.map { voice ->
-            GoogleVoiceCandidate(
-                name = voice.name,
-                locale = voice.locale,
-                isNetworkConnectionRequired = voice.isNetworkConnectionRequired,
-                features = voice.features ?: emptySet(),
-            )
-        }
-        val matchedCandidate = matchGoogleVoice(
-            candidates = candidates,
-            targetVoiceName = requestedVoiceName,
+        val matchedVoice = resolveVoiceWithCache(
+            cache = handle.voiceCache,
+            toCandidate = { it.toCandidate() },
+            requestedVoiceName = requestedVoiceName,
             targetLocale = targetLocale,
             allowFallback = allowFallback,
         )
-        val matchedVoice = matchedCandidate?.let { picked ->
-            rawVoices.firstOrNull { it.name == picked.name }
-        }
         if (matchedVoice == null) {
             bridgeWarn("No matching Google voice for req=$requestedVoiceName locale=$targetLocale")
             finishError(TextToSpeech.ERROR_NOT_INSTALLED_YET)
             return
         }
 
-        var voiceStatus = runCatching { engine.setVoice(matchedVoice) }.getOrDefault(TextToSpeech.ERROR)
-        if (voiceStatus == TextToSpeech.ERROR) {
-            bridgeWarn("setVoice(${matchedVoice.name}) failed; rebinding Google TTS client")
-            invalidateTts(engine)
-            engine = ensureTts()
-            val reboundVoice = engine?.let { rebound ->
-                runCatching { rebound.voices.orEmpty().firstOrNull { it.name == matchedVoice.name } }.getOrNull()
-            }
-            if (engine == null || reboundVoice == null) {
+        var voiceStatus = runCatching { handle.engine.setVoice(matchedVoice) }.getOrDefault(TextToSpeech.ERROR)
+        if (voiceStatus != TextToSpeech.SUCCESS) {
+            bridgeWarn("setVoice(${matchedVoice.name}) failed (status=$voiceStatus); rebinding Google TTS client")
+            invalidateTts(handle.engine)
+            handle = ensureTtsHandle()
+            val reboundVoice = handle?.voiceCache?.findVoice(matchedVoice.name)
+            if (handle == null || reboundVoice == null) {
                 finishError(TextToSpeech.ERROR_SYNTHESIS)
                 return
             }
-            voiceStatus = runCatching { engine.setVoice(reboundVoice) }.getOrDefault(TextToSpeech.ERROR)
-            if (voiceStatus == TextToSpeech.ERROR) {
+            voiceStatus = runCatching { handle.engine.setVoice(reboundVoice) }.getOrDefault(TextToSpeech.ERROR)
+            if (voiceStatus != TextToSpeech.SUCCESS) {
                 finishError(TextToSpeech.ERROR_SYNTHESIS)
                 return
             }
@@ -652,12 +1134,12 @@ class GoogleTtsPcmBridge(
             useTextProto = useTextProto,
             sink = sink,
             terminalCalled = terminalCalled,
-            initialHandle = AndroidBridgeTtsHandle(engine),
+            initialHandle = handle,
             initialVoiceBound = true,
             activeUtterances = activeUtterances,
-            ensureHandle = { ensureTts()?.let(::AndroidBridgeTtsHandle) },
-            invalidateHandle = { handle ->
-                invalidateTts((handle as? AndroidBridgeTtsHandle)?.engine)
+            ensureHandle = { ensureTtsHandle() },
+            invalidateHandle = { dead ->
+                invalidateTts((dead as? AndroidBridgeTtsHandle)?.engine)
             },
             createTempFile = {
                 runCatching {
@@ -675,17 +1157,18 @@ class GoogleTtsPcmBridge(
             session.cancelled.set(true)
             session.queue.offer(BridgeEvent.Stopped)
         }
-        runCatching { tts?.stop() }.let { }
+        runCatching { activeHandle?.engine?.stop() }.let { }
     }
 
     fun shutdown() {
         shutdownFlag = true
         stop()
         synchronized(initLock) {
-            val existing = tts
-            tts = null
+            val existing = activeHandle
+            activeHandle = null
             initialized = false
-            runCatching { existing?.shutdown() }.let { }
+            existing?.clearVoiceCache()
+            runCatching { existing?.engine?.shutdown() }.let { }
         }
     }
 
@@ -699,7 +1182,13 @@ class GoogleTtsPcmBridge(
         private const val MIN_PROSODY_FACTOR = 0.1f
         private const val MAX_PROSODY_FACTOR = 4.0f
         private const val MAX_TAIL_READ_BUFFER_BYTES = 16_384L
-        private const val MAX_PLAUSIBLE_WORD_SPAN_CHARS = 40
+
+        private fun Voice.toCandidate(): GoogleVoiceCandidate = GoogleVoiceCandidate(
+            name = name,
+            locale = locale,
+            isNetworkConnectionRequired = isNetworkConnectionRequired,
+            features = features ?: emptySet(),
+        )
 
         private inline fun bridgeLog(block: () -> Unit) {
             runCatching { block() }.let { }
@@ -707,6 +1196,58 @@ class GoogleTtsPcmBridge(
 
         private fun bridgeWarn(message: String) {
             runCatching { Log.w(TAG, message) }.let { }
+        }
+
+        internal fun matchesRequestedVoice(candidateName: String, requestedName: String): Boolean {
+            val cleanTarget = requestedName.trim()
+            if (cleanTarget.isEmpty()) return true
+            if (candidateName.equals(cleanTarget, ignoreCase = true) ||
+                candidateName.removeSuffix("-local").equals(cleanTarget.removeSuffix("-local"), ignoreCase = true)
+            ) {
+                return true
+            }
+            val targetStar = MlKitVoiceRepository.extractStarToken(cleanTarget)
+            return targetStar != null && MlKitVoiceRepository.extractStarToken(candidateName) == targetStar
+        }
+
+        internal fun <V : Any> resolveVoiceWithCache(
+            cache: EngineVoiceCache<V>,
+            toCandidate: (V) -> GoogleVoiceCandidate,
+            requestedVoiceName: String?,
+            targetLocale: Locale,
+            allowFallback: Boolean,
+        ): V? {
+            val initial = cache.getVoicesWithHit(forceRefresh = false)
+            var usedCache = initial.fromCache
+            var rawVoices = initial.voices
+            if (rawVoices.isEmpty() && usedCache) {
+                usedCache = false
+                rawVoices = cache.getVoices(forceRefresh = true)
+            }
+            if (rawVoices.isEmpty()) return null
+
+            fun pick(voices: Set<V>): V? {
+                val candidates = voices.map(toCandidate)
+                val matched = matchGoogleVoice(
+                    candidates = candidates,
+                    targetVoiceName = requestedVoiceName,
+                    targetLocale = targetLocale,
+                    allowFallback = allowFallback,
+                ) ?: return null
+                return voices.firstOrNull { toCandidate(it).name == matched.name }
+            }
+
+            var matched = pick(rawVoices)
+            val cleanTarget = requestedVoiceName?.trim()?.takeIf { it.isNotEmpty() }
+            if (usedCache &&
+                (matched == null || (cleanTarget != null && !matchesRequestedVoice(toCandidate(matched).name, cleanTarget)))
+            ) {
+                val refreshed = cache.getVoices(forceRefresh = true)
+                if (refreshed.isNotEmpty()) {
+                    matched = pick(refreshed) ?: matched
+                }
+            }
+            return matched
         }
 
         internal fun synthesizeWithFallback(
@@ -804,7 +1345,7 @@ class GoogleTtsPcmBridge(
                     )
 
                 val utteranceId = utteranceIdFactory()
-                val session = UtteranceSession(textLength = rawText.length)
+                val session = UtteranceSession(rawText = rawText)
                 activeUtterances[utteranceId] = session
 
                 try {
@@ -887,6 +1428,7 @@ class GoogleTtsPcmBridge(
                         } else {
                             null
                         },
+                        flushOrderDetector = { session.flushOrderDetector() },
                         terminalCalled = terminalCalled,
                         pollTimeoutMs = pollTimeoutMs,
                     )
@@ -961,6 +1503,7 @@ class GoogleTtsPcmBridge(
             onCancelEngine: () -> Unit,
             onTimeout: () -> Unit = {},
             onBeforePreStartError: ((Int) -> Boolean)? = null,
+            flushOrderDetector: () -> List<BridgeEvent.RangeStart> = { emptyList() },
             terminalCalled: AtomicBoolean = AtomicBoolean(false),
             pollTimeoutMs: Long = EVENT_POLL_TIMEOUT_MS,
         ) {
@@ -981,7 +1524,7 @@ class GoogleTtsPcmBridge(
             var currentSampleRateHz = DEFAULT_SAMPLE_RATE_HZ
             var currentAudioFormat = AudioFormat.ENCODING_PCM_16BIT
             var currentChannelCount = DEFAULT_CHANNEL_COUNT
-            val pendingRangeStarts = mutableListOf<BridgeEvent.RangeStart>()
+            val pendingPreStartEvents = mutableListOf<BridgeEvent.RangeStart>()
             val frameAligner = PcmFrameAligner(
                 bytesPerFrame(currentAudioFormat, currentChannelCount),
             )
@@ -990,16 +1533,38 @@ class GoogleTtsPcmBridge(
                 initialSampleRateHz = currentSampleRateHz,
             )
 
-            fun flushPendingRangeStarts(force: Boolean = false) {
-                if (!started || pendingRangeStarts.isEmpty()) return
-                if (!force && starRangeAdjuster.shouldBufferForOnset()) return
-                if (!terminalCalled.get() && !sink.hasFinished()) {
-                    for (range in pendingRangeStarts) {
-                        val adjusted = starRangeAdjuster.adjustRangeStart(range)
-                        sink.rangeStart(adjusted.markerInFrames, adjusted.start, adjusted.end)
-                    }
+            fun emitAdjusted(events: List<BridgeEvent.RangeStart>) {
+                if (events.isEmpty() || terminalCalled.get() || sink.hasFinished()) return
+                for (range in events) {
+                    sink.rangeStart(range.markerInFrames, range.start, range.end)
                 }
-                pendingRangeStarts.clear()
+            }
+
+            fun submitRangeEvent(event: BridgeEvent.RangeStart) {
+                if (terminalCalled.get() || sink.hasFinished()) return
+                if (!started) {
+                    pendingPreStartEvents += event
+                    return
+                }
+                emitAdjusted(starRangeAdjuster.submitRangeStart(event))
+            }
+
+            fun flushPreStartEvents() {
+                if (!started || pendingPreStartEvents.isEmpty()) return
+                val snapshot = pendingPreStartEvents.toList()
+                pendingPreStartEvents.clear()
+                for (event in snapshot) {
+                    emitAdjusted(starRangeAdjuster.submitRangeStart(event))
+                }
+            }
+
+            fun flushAllRangeStarts() {
+                if (!started) return
+                flushPreStartEvents()
+                for (event in flushOrderDetector()) {
+                    submitRangeEvent(event)
+                }
+                emitAdjusted(starRangeAdjuster.flush())
             }
 
             fun writeAudioChunkToSink(buf: ByteArray, offset: Int, len: Int): Int {
@@ -1023,18 +1588,18 @@ class GoogleTtsPcmBridge(
                 starRangeAdjuster.updateSampleRate(sampleRateHz)
                 frameAligner.updateBytesPerFrame(bytesPerFrame(audioFormat, channelCount))
                 if (started) {
-                    flushPendingRangeStarts()
+                    flushPreStartEvents()
                     return true
                 }
                 val rc = sink.start(sampleRateHz, audioFormat, channelCount)
                 started = true
                 if (rc != TextToSpeech.SUCCESS) {
-                    pendingRangeStarts.clear()
+                    pendingPreStartEvents.clear()
                     onCancelEngine()
                     finishDone()
                     return false
                 }
-                flushPendingRangeStarts()
+                flushPreStartEvents()
                 return true
             }
 
@@ -1058,7 +1623,7 @@ class GoogleTtsPcmBridge(
                         )
                         if (rc == TextToSpeech.SUCCESS) {
                             streamedPcmBytes += len.toLong()
-                            flushPendingRangeStarts()
+                            emitAdjusted(starRangeAdjuster.drainReady())
                         }
                         rc
                     },
@@ -1068,9 +1633,9 @@ class GoogleTtsPcmBridge(
             while (true) {
                 if (isCancelled()) {
                     if (started) {
-                        flushPendingRangeStarts(force = true)
+                        flushAllRangeStarts()
                     } else {
-                        pendingRangeStarts.clear()
+                        pendingPreStartEvents.clear()
                     }
                     finishDone()
                     break
@@ -1088,12 +1653,12 @@ class GoogleTtsPcmBridge(
                         }
                         val tailResult = streamWavTail(tempFile, wavInfo)
                         if (tailResult == TextToSpeech.SUCCESS) {
-                            flushPendingRangeStarts(force = true)
+                            flushAllRangeStarts()
                             finishDone()
                             break
                         }
                     }
-                    pendingRangeStarts.clear()
+                    pendingPreStartEvents.clear()
                     finishError(TextToSpeech.ERROR_NETWORK_TIMEOUT)
                     break
                 }
@@ -1124,23 +1689,16 @@ class GoogleTtsPcmBridge(
                         )
                         if (chunkResult == TextToSpeech.SUCCESS) {
                             streamedPcmBytes += event.audio.size.toLong()
-                            flushPendingRangeStarts()
+                            emitAdjusted(starRangeAdjuster.drainReady())
                         } else {
-                            pendingRangeStarts.clear()
+                            pendingPreStartEvents.clear()
                             onCancelEngine()
                             finishDone()
                             break
                         }
                     }
                     is BridgeEvent.RangeStart -> {
-                        if (!terminalCalled.get() && !sink.hasFinished()) {
-                            if (started && !starRangeAdjuster.shouldBufferForOnset()) {
-                                val adjusted = starRangeAdjuster.adjustRangeStart(event)
-                                sink.rangeStart(adjusted.markerInFrames, adjusted.start, adjusted.end)
-                            } else {
-                                pendingRangeStarts += event
-                            }
-                        }
+                        submitRangeEvent(event)
                     }
                     is BridgeEvent.Done -> {
                         val wavInfo = tempFile?.let { runCatching { parseWavInfo(it) }.getOrNull() }
@@ -1150,7 +1708,7 @@ class GoogleTtsPcmBridge(
                             }
                             val tailResult = streamWavTail(tempFile, wavInfo)
                             if (tailResult != TextToSpeech.SUCCESS) {
-                                pendingRangeStarts.clear()
+                                pendingPreStartEvents.clear()
                                 onCancelEngine()
                                 finishDone()
                                 break
@@ -1164,114 +1722,33 @@ class GoogleTtsPcmBridge(
                         ) {
                             break
                         }
-                        flushPendingRangeStarts(force = true)
+                        flushAllRangeStarts()
                         finishDone()
                         break
                     }
                     is BridgeEvent.Error -> {
                         if (!started && !sink.hasStarted() && onBeforePreStartError?.invoke(event.errorCode) == true) {
-                            pendingRangeStarts.clear()
+                            pendingPreStartEvents.clear()
                             break
                         }
                         if (started) {
-                            flushPendingRangeStarts(force = true)
+                            flushAllRangeStarts()
                         } else {
-                            pendingRangeStarts.clear()
+                            pendingPreStartEvents.clear()
                         }
                         finishError(event.errorCode)
                         break
                     }
                     is BridgeEvent.Stopped -> {
                         if (started) {
-                            flushPendingRangeStarts(force = true)
+                            flushAllRangeStarts()
                         } else {
-                            pendingRangeStarts.clear()
+                            pendingPreStartEvents.clear()
                         }
                         finishDone()
                         break
                     }
                 }
-            }
-        }
-
-        internal fun normalizeRangeStart(
-            session: UtteranceSession,
-            start: Int,
-            end: Int,
-            frame: Int,
-        ): BridgeEvent.RangeStart? {
-            if (session.textLength <= 0) return null
-            val textLength = session.textLength
-            val standardValid = start in 0 until end && end <= textLength && frame >= 0
-            val swappedValid = end in 0 until frame && frame <= textLength && start >= 0
-
-            if (swappedValid && !standardValid && session.detectedRangeStartOrder == null) {
-                session.detectedRangeStartOrder = RangeStartOrder.AOSP_SWAPPED
-            } else if (standardValid && !swappedValid && session.detectedRangeStartOrder == null) {
-                session.detectedRangeStartOrder = RangeStartOrder.STANDARD
-            }
-
-            return normalizeRangeStart(
-                textLength = textLength,
-                start = start,
-                end = end,
-                frame = frame,
-                preferredOrder = session.detectedRangeStartOrder,
-            )
-        }
-
-        internal fun normalizeRangeStart(
-            textLength: Int,
-            start: Int,
-            end: Int,
-            frame: Int,
-            preferredOrder: RangeStartOrder? = null,
-        ): BridgeEvent.RangeStart? {
-            if (textLength <= 0) return null
-            // Standard UtteranceProgressListener contract: (start, end, frame).
-            val standardValid = start in 0 until end && end <= textLength && frame >= 0
-            // AOSP FileSynthesisCallback.rangeStart(markerInFrames, start, end) passes
-            // (markerInFrames, start, end) directly into dispatchOnRangeStart(start, end, frame).
-            val swappedValid = end in 0 until frame && frame <= textLength && start >= 0
-
-            return when {
-                swappedValid && !standardValid -> BridgeEvent.RangeStart(
-                    markerInFrames = start,
-                    start = end,
-                    end = frame,
-                )
-                standardValid && !swappedValid -> BridgeEvent.RangeStart(
-                    markerInFrames = frame,
-                    start = start,
-                    end = end,
-                )
-                standardValid && swappedValid -> {
-                    val useSwapped = when (preferredOrder) {
-                        RangeStartOrder.AOSP_SWAPPED -> true
-                        RangeStartOrder.STANDARD -> false
-                        null -> {
-                            val standardWordLen = end - start
-                            val swappedWordLen = frame - end
-                            swappedWordLen <= MAX_PLAUSIBLE_WORD_SPAN_CHARS &&
-                                (standardWordLen > MAX_PLAUSIBLE_WORD_SPAN_CHARS ||
-                                    standardWordLen > swappedWordLen * 8)
-                        }
-                    }
-                    if (useSwapped) {
-                        BridgeEvent.RangeStart(
-                            markerInFrames = start,
-                            start = end,
-                            end = frame,
-                        )
-                    } else {
-                        BridgeEvent.RangeStart(
-                            markerInFrames = frame,
-                            start = start,
-                            end = end,
-                        )
-                    }
-                }
-                else -> null
             }
         }
 

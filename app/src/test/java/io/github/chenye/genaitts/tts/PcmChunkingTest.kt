@@ -1,9 +1,13 @@
 package io.github.chenye.genaitts.tts
 
+import android.media.AudioFormat
 import android.speech.tts.TextToSpeech
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class PcmChunkingTest {
     @Test
@@ -143,5 +147,30 @@ class PcmChunkingTest {
             byteArrayOf(10, 11, 12, 13, 14, 15, 16, 17),
             emitted4.flatMap { it.toList() }.toByteArray(),
         )
+    }
+
+    @Test
+    fun `StarRangeAdjuster 10 ms RMS onset ignores single-sample spikes across chunk boundaries`() {
+        val adjuster = StarRangeAdjuster(
+            voiceName = "en-us-x-star02-local",
+            initialSampleRateHz = 24_000,
+        )
+        // Window 0 (frames 0..239): single-sample spike of 1500 (~ -26.8 dBFS peak, but RMS = 0.00296 < 0.00398).
+        val windowWithSpike = ByteBuffer.allocate(240 * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+            repeat(120) { putShort(0) }
+            putShort(1500)
+            repeat(119) { putShort(0) }
+        }.array()
+        adjuster.onPcmFrames(windowWithSpike, audioFormat = AudioFormat.ENCODING_PCM_16BIT, channelCount = 1)
+        assertNull(adjuster.firstActiveFrame)
+
+        // Window 1 (frames 240..479): split across two 120-frame chunks with sustained 200 (~ -44.3 dBFS > -48 dBFS).
+        val halfWindowActive = ByteBuffer.allocate(120 * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+            repeat(120) { putShort(200) }
+        }.array()
+        adjuster.onPcmFrames(halfWindowActive, audioFormat = AudioFormat.ENCODING_PCM_16BIT, channelCount = 1)
+        assertNull(adjuster.firstActiveFrame)
+        adjuster.onPcmFrames(halfWindowActive, audioFormat = AudioFormat.ENCODING_PCM_16BIT, channelCount = 1)
+        assertEquals(240L, adjuster.firstActiveFrame)
     }
 }

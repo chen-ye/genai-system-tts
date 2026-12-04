@@ -66,7 +66,7 @@ adb connect <device-ip>:<port>
 adb install -r path/to/genai-system-tts.apk
 ```
 
-*(CI debug artifacts use an ephemeral runner keystore, so switching between a local debug build, a CI debug artifact, and a signed release APK requires uninstalling the earlier package first.)*
+*(Plain local debug builds and CI debug artifacts use the default/ephemeral debug keystore, so switching between them and a signed release APK requires uninstalling the earlier package first—unless you build locally with `./scripts/install-debug.sh` below.)*
 
 ---
 
@@ -126,6 +126,16 @@ On macOS using Android Studio’s bundled JBR:
 ```
 
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`.
+
+### Same-key local debug install (1Password)
+
+To build and install a local `debug` APK signed with the same key as GitHub Releases (updating in place over `prerelease` or tagged release installs without uninstalling):
+
+```bash
+./scripts/install-debug.sh
+```
+
+By default this runs `installDebug`; pass any Gradle tasks to override (for example `./scripts/install-debug.sh assembleDebug`). It resolves `signing.env.op` and the keystore attachment via the 1Password CLI (`OP_ACCOUNT` defaults to `my.1password.com`).
 
 ### CI and releases
 

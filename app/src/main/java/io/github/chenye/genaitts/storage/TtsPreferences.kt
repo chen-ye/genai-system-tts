@@ -14,6 +14,7 @@ data class TtsSettingsSnapshot(
     val selectedVoiceName: String? = null,
     val defaultLocaleTag: String = TtsPreferences.DEFAULT_LOCALE_TAG,
     val allowVoiceFallback: Boolean = false,
+    val multiSentenceProsodyEnabled: Boolean = true,
 ) {
     fun resolveDefaultLocale(): Locale {
         val parsed = Locale.forLanguageTag(defaultLocaleTag)
@@ -66,6 +67,13 @@ class TtsPreferences(
         _settings.value = readSnapshot()
     }
 
+    fun isMultiSentenceProsodyEnabled(): Boolean = _settings.value.multiSentenceProsodyEnabled
+
+    fun setMultiSentenceProsodyEnabled(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_MULTI_SENTENCE_PROSODY, enabled) }
+        _settings.value = readSnapshot()
+    }
+
     fun resolveDefaultLocale(): Locale = _settings.value.resolveDefaultLocale()
 
     fun getCachedVoiceCatalog(): List<AdvertisedVoice> =
@@ -89,10 +97,12 @@ class TtsPreferences(
             ?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_LOCALE_TAG
         val fallback = prefs.getBoolean(KEY_ALLOW_VOICE_FALLBACK, false)
+        val multiSentenceProsody = prefs.getBoolean(KEY_MULTI_SENTENCE_PROSODY, true)
         return TtsSettingsSnapshot(
             selectedVoiceName = voice,
             defaultLocaleTag = localeTag,
             allowVoiceFallback = fallback,
+            multiSentenceProsodyEnabled = multiSentenceProsody,
         )
     }
 
@@ -101,6 +111,7 @@ class TtsPreferences(
         private const val KEY_SELECTED_VOICE = "selected_voice_name"
         private const val KEY_DEFAULT_LOCALE_TAG = "default_locale_tag"
         private const val KEY_ALLOW_VOICE_FALLBACK = "allow_voice_fallback"
+        private const val KEY_MULTI_SENTENCE_PROSODY = "multi_sentence_prosody_enabled"
         private const val KEY_CACHED_VOICE_CATALOG = "cached_voice_catalog_v1"
         const val DEFAULT_LOCALE_TAG = "en-US"
 

@@ -146,7 +146,7 @@ fun buildDiagnosticsReport(
     appendLine("Default system TTS engine: ${state.systemEngineStatus.defaultEnginePackage ?: "unknown"} (active=${state.systemEngineStatus.isActiveDefault})")
     appendLine("Local engine bound: ${state.localTtsReady}")
     appendLine("Locale: ${settings.defaultLocaleTag} (matched=${state.matchedLocaleTag})")
-    appendLine("Selected voice: ${settings.selectedVoiceName ?: "auto"} | Google fallback: ${settings.allowVoiceFallback}")
+    appendLine("Selected voice: ${settings.selectedVoiceName ?: "auto"} | Google fallback: ${settings.allowVoiceFallback} | Multi-sentence prosody: ${settings.multiSentenceProsodyEnabled}")
     appendLine("ML Kit overall availability: ${state.overallAvailability.name}")
     val pkg = state.packageDiagnostics
     if (pkg != null) {

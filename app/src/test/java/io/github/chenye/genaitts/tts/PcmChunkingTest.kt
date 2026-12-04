@@ -83,4 +83,65 @@ class PcmChunkingTest {
         assertEquals(TextToSpeech.STOPPED, result)
         assertEquals(1, calls)
     }
+
+    @Test
+    fun `PcmFrameAligner carries odd trailing bytes across chunks for 2-byte and 4-byte frames`() {
+        val aligner2 = PcmFrameAligner(initialBytesPerFrame = 2)
+        val emitted2 = mutableListOf<ByteArray>()
+        assertEquals(
+            TextToSpeech.SUCCESS,
+            aligner2.streamAligned(
+                audio = byteArrayOf(1, 2, 3),
+                maxBufferSize = 4,
+                isCancelled = { false },
+                writeChunk = { buf, off, len ->
+                    assertEquals(0, len % 2)
+                    emitted2 += buf.copyOfRange(off, off + len)
+                    TextToSpeech.SUCCESS
+                },
+            ),
+        )
+        assertEquals(1, aligner2.pendingByteCount())
+        assertEquals(
+            TextToSpeech.SUCCESS,
+            aligner2.streamAligned(
+                audio = byteArrayOf(4, 5, 6, 7, 8),
+                maxBufferSize = 4,
+                isCancelled = { false },
+                writeChunk = { buf, off, len ->
+                    assertEquals(0, len % 2)
+                    emitted2 += buf.copyOfRange(off, off + len)
+                    TextToSpeech.SUCCESS
+                },
+            ),
+        )
+        assertEquals(0, aligner2.pendingByteCount())
+        assertArrayEquals(
+            byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8),
+            emitted2.flatMap { it.toList() }.toByteArray(),
+        )
+
+        val aligner4 = PcmFrameAligner(initialBytesPerFrame = 4)
+        val emitted4 = mutableListOf<ByteArray>()
+        aligner4.streamAligned(byteArrayOf(10, 11), maxBufferSize = 4, isCancelled = { false }) { buf, off, len ->
+            assertEquals(0, len % 4)
+            emitted4 += buf.copyOfRange(off, off + len)
+            TextToSpeech.SUCCESS
+        }
+        aligner4.streamAligned(byteArrayOf(12), maxBufferSize = 4, isCancelled = { false }) { buf, off, len ->
+            assertEquals(0, len % 4)
+            emitted4 += buf.copyOfRange(off, off + len)
+            TextToSpeech.SUCCESS
+        }
+        aligner4.streamAligned(byteArrayOf(13, 14, 15, 16, 17), maxBufferSize = 4, isCancelled = { false }) { buf, off, len ->
+            assertEquals(0, len % 4)
+            emitted4 += buf.copyOfRange(off, off + len)
+            TextToSpeech.SUCCESS
+        }
+        assertEquals(0, aligner4.pendingByteCount())
+        assertArrayEquals(
+            byteArrayOf(10, 11, 12, 13, 14, 15, 16, 17),
+            emitted4.flatMap { it.toList() }.toByteArray(),
+        )
+    }
 }

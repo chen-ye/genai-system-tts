@@ -539,6 +539,7 @@ private fun GenAiTtsScreen(
                                     )
                                 },
                                 onToggleSpeak = ::togglePreviewSpeech,
+                                onToggleMultiSentenceProsody = { preferences.setMultiSentenceProsodyEnabled(it) },
                                 onToggleFallback = { preferences.setAllowVoiceFallback(it) },
                             )
                             Spacer(modifier = Modifier.height(12.dp))
@@ -636,6 +637,7 @@ private fun GenAiTtsScreen(
                                 )
                             },
                             onToggleSpeak = ::togglePreviewSpeech,
+                            onToggleMultiSentenceProsody = { preferences.setMultiSentenceProsodyEnabled(it) },
                             onToggleFallback = { preferences.setAllowVoiceFallback(it) },
                         )
                         Spacer(modifier = Modifier.height(12.dp))

@@ -314,6 +314,7 @@ class GenAiTextToSpeechService : TextToSpeechService() {
             speechRate = request.speechRate,
             pitch = request.pitch,
             allowFallback = settings.allowVoiceFallback,
+            multiSentenceProsodyEnabled = settings.multiSentenceProsodyEnabled,
             sink = SynthesisCallbackSink(callback),
         )
     }

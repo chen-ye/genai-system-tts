@@ -17,15 +17,18 @@ class TtsPreferencesTest {
         assertNull(prefs.settings.value.selectedVoiceName)
         assertEquals("en-US", prefs.settings.value.defaultLocaleTag)
         assertFalse(prefs.settings.value.allowVoiceFallback)
+        assertTrue(prefs.settings.value.multiSentenceProsodyEnabled)
         assertEquals(Locale.US, prefs.resolveDefaultLocale())
 
         prefs.setSelectedVoiceName("  star08  ")
         prefs.setDefaultLocaleTag("en-GB")
         prefs.setAllowVoiceFallback(true)
+        prefs.setMultiSentenceProsodyEnabled(false)
 
         assertEquals("star08", prefs.settings.value.selectedVoiceName)
         assertEquals("en-GB", prefs.settings.value.defaultLocaleTag)
         assertTrue(prefs.settings.value.allowVoiceFallback)
+        assertFalse(prefs.settings.value.multiSentenceProsodyEnabled)
         assertEquals(Locale.UK, prefs.resolveDefaultLocale())
 
         // Recreate wrapper over same backing store
@@ -33,6 +36,7 @@ class TtsPreferencesTest {
         assertEquals("star08", reloaded.getSelectedVoiceName())
         assertEquals("en-GB", reloaded.getDefaultLocaleTag())
         assertTrue(reloaded.isAllowVoiceFallback())
+        assertFalse(reloaded.isMultiSentenceProsodyEnabled())
 
         // Blanking selected voice clears it back to null
         reloaded.setSelectedVoiceName("   ")

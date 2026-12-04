@@ -9,6 +9,8 @@ local.properties
 ._*
 captures/
 .cxx/
+__pycache__/
+*.py[cod]
 *.keystore
 *.jks
 .env*

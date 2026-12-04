@@ -41,6 +41,7 @@ fun VoicePreviewCard(
     onPitchChange: (Float) -> Unit,
     onResetControls: () -> Unit,
     onToggleSpeak: () -> Unit,
+    onToggleMultiSentenceProsody: (Boolean) -> Unit,
     onToggleFallback: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -150,6 +151,44 @@ fun VoicePreviewCard(
                         text = uiState.ttsStatusMessage,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .toggleable(
+                        value = settings.multiSentenceProsodyEnabled,
+                        role = Role.Switch,
+                        onValueChange = onToggleMultiSentenceProsody,
+                    ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Multi-sentence prosody",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Keep VoiceLM prosody continuous across sentences up to 600 chars",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.multiSentenceProsodyEnabled,
+                        onCheckedChange = null,
                     )
                 }
             }

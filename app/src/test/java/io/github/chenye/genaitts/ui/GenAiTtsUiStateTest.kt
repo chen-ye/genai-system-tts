@@ -133,6 +133,7 @@ class GenAiTtsUiStateTest {
             apiLevel = 35,
         )
         assertTrue(report.contains("Google Pixel 10 (API 35)"))
+        assertTrue(report.contains("Multi-sentence prosody: true"))
         assertTrue(report.contains("com.google.android.tts: missing"))
         assertTrue(report.contains("com.google.android.aicore: missing"))
         assertTrue(report.contains("tts.voices: 1 (installed=1)"))

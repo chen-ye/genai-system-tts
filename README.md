@@ -148,6 +148,7 @@ By default this runs `installDebug`; pass any Gradle tasks to override (for exam
 ## Further reading & license
 
 - [Google TTS & ML Kit GenAI Quirks (`QUIRKS.md`)](QUIRKS.md)
+- [SSML Reference for `*star*` Voices (`docs/ssml.md`)](docs/ssml.md)
 - [Companion Reader Quirks (`tts-reader/QUIRKS.md`)](https://github.com/chen-ye/tts-reader/blob/main/QUIRKS.md)
 - [Design System (`DESIGN.md`)](DESIGN.md)
 - [Engineering & Agent Invariants (`AGENTS.md`)](AGENTS.md)

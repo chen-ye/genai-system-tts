@@ -117,6 +117,8 @@ Text (Lpmc) {
 
 ## 6. SSML Support (`ssml_transducer_portable.cc`) & No Single-Shot Frame Rebasing
 
+For the complete parsed tag/attribute reference, copy-pasteable examples, and caller caveats, see [`docs/ssml.md`](docs/ssml.md).
+
 ### 6.1 Tag Behavior: `voicelm` (`*star*`) vs. `locovoc`
 
 `com.google.android.tts` parses SSML through `ssml_transducer_portable.cc`, whose downstream effect differs sharply between VoiceLM and `locovoc`:
@@ -126,9 +128,10 @@ Text (Lpmc) {
 | `<speak>`, `<p>`, `<s>` | Supported | Supported | Splits utterances at structural boundaries |
 | `<say-as>`, `<sub>` | Supported | Supported | Rewrites text prior to tokenization |
 | `<prosody rate="...">` | Supported | Supported | Maps to `SpeedyAudioSink` `[0.5f, 4.0f]` on VoiceLM |
-| `<break>` | **Degraded (`"..."`)** | Supported | `ssml_transducer_portable.cc` converts `<break>` to ellipsis `"..."` for VoiceLM rather than native acoustic silence |
-| `<prosody pitch/volume>`, `<emphasis>` | **Degraded / Ignored** | Supported | `locovoc` Duration/Prosody models consume full prosody annotations; VoiceLM has limited/no native token control |
-| `<mark>` | **Ignored / Unaligned** | Supported | `timing_info_provider` + `gtb` emit plaintext `LucidPiece` offsets, not XML mark offsets |
+| `<break>` | **Degraded (`"..."`)** | Supported | `ssml_transducer_portable.cc` emits `LucidSilence`, and VoiceLM's `lm_data.cc` converts `LucidSilence` to literal `"..."` (while `locovoc` renders native silence frames) |
+| `<prosody pitch/volume>` | **Ignored** | Supported | `locovoc` Duration/Prosody models consume pitch and volume; VoiceLM (`SpeedyAudioSink`) pins `sonicSetPitch(1.0f)` and ignores volume |
+| `<emphasis>` | **Partially degraded (rate-only)** | Supported | `ssml_transducer_portable.cc` expands `<emphasis>` into `<prosody>` (`strong`: `+1st`/`90%`/`+5dB`; `moderate`/omitted: `medium`/`90%`/`+4dB`; `none`: `medium`/`medium`/`medium`; `reduced`: `-1st`/`112%`/`-1dB`); VoiceLM ignores pitch/volume while applying rate (`90%` / `112%`) via `SpeedyAudioSink` |
+| `<mark>` | **Dropped at JNI** | **Dropped at JNI** | Dropped at `composer_jni.cc` (`"Ignoring non-token timepoint"`) for both VoiceLM and `locovoc` / `locomel` |
 
 ### 6.2 Why Single-Shot SSML Runtime Frame Rebasing Is Unviable (NO-GO)
 

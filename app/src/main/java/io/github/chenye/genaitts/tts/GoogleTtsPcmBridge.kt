@@ -10,6 +10,7 @@ import android.speech.tts.Voice
 import android.util.Log
 import java.io.File
 import java.io.RandomAccessFile
+import java.text.BreakIterator
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -18,6 +19,11 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.round
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 data class GoogleVoiceCandidate(
     val name: String,
@@ -453,9 +459,16 @@ internal sealed interface SynthesisAttemptResult {
     ) : SynthesisAttemptResult
 }
 
+internal data class UtteranceChunk(
+    val text: String,
+    val charStart: Int,
+    val charEnd: Int,
+)
+
 internal class StarRangeAdjuster(
     voiceName: String?,
     initialSampleRateHz: Int = GoogleTtsPcmBridge.DEFAULT_SAMPLE_RATE_HZ,
+    effectiveRate: Float = 1.0f,
     private val rmsThreshold: Double = DEFAULT_RMS_THRESHOLD,
 ) {
     private data class PendingBucket(
@@ -465,6 +478,11 @@ internal class StarRangeAdjuster(
 
     val isEnabled: Boolean = isStarVoice(voiceName)
     private var sampleRateHz: Int = initialSampleRateHz.coerceAtLeast(1)
+    private val safeRate: Double = if (effectiveRate.isFinite() && effectiveRate > 0f) {
+        effectiveRate.toDouble()
+    } else {
+        1.0
+    }
     var streamedFrames: Long = 0L
         private set
     var firstActiveFrame: Long? = null
@@ -479,14 +497,17 @@ internal class StarRangeAdjuster(
     private var prevBucketEnd: Long? = null
     private var lastEmittedFrame: Long? = null
 
+    private val exactStepFrames: Double
+        get() = (sampleRateHz / 5.0) / safeRate
+
     val stepFrames: Int
-        get() = (sampleRateHz / 5).coerceAtLeast(1)
+        get() = exactStepFrames.roundToInt().coerceAtLeast(1)
 
     val rmsWindowFrames: Int
         get() = (sampleRateHz / 100).coerceAtLeast(1)
 
     val maxOnsetBufferFrames: Long
-        get() = maxOf(stepFrames.toLong() * 2L, (sampleRateHz / 2).toLong())
+        get() = maxOf(stepFrames.toLong() * 2L, ((sampleRateHz / 2.0) / safeRate).roundToLong())
 
     fun updateSampleRate(sampleRateInHz: Int) {
         if (sampleRateInHz > 0) {
@@ -524,11 +545,15 @@ internal class StarRangeAdjuster(
 
     fun isGridMarker(markerInFrames: Int): Boolean {
         if (markerInFrames < 0) return false
-        val step = stepFrames.toLong()
+        val exactStep = exactStepFrames
+        val toleranceFrames = maxOf(
+            QUANTIZATION_TOLERANCE_FRAMES,
+            ceil(QUANTIZATION_TOLERANCE_FRAMES / safeRate).toLong(),
+        )
         val marker = markerInFrames.toLong()
-        if (marker < step - QUANTIZATION_TOLERANCE_FRAMES) return false
-        val nearestMultiple = bucketFrameFor(marker, step)
-        return kotlin.math.abs(marker - nearestMultiple) <= QUANTIZATION_TOLERANCE_FRAMES
+        if (marker < stepFrames.toLong() - toleranceFrames) return false
+        val nearestMultiple = bucketFrameFor(marker, exactStep)
+        return abs(marker - nearestMultiple) <= toleranceFrames
     }
 
     fun submitRangeStart(event: BridgeEvent.RangeStart): List<BridgeEvent.RangeStart> {
@@ -566,15 +591,23 @@ internal class StarRangeAdjuster(
 
     fun flush(): List<BridgeEvent.RangeStart> {
         if (!isEnabled) return emptyList()
+        val eosMaxFrame = if (
+            streamedFrames >= stepFrames.toLong() &&
+            streamedFrames >= (prevBucketEnd ?: 0L)
+        ) {
+            streamedFrames
+        } else {
+            null
+        }
         val out = mutableListOf<BridgeEvent.RangeStart>()
         if (onsetBuffer.isNotEmpty()) {
             for (buffered in onsetBuffer) {
-                processAfterOnset(buffered, out)
+                processAfterOnset(buffered, out, eosMaxFrame)
             }
             onsetBuffer.clear()
         }
         currentBucket?.let { bucket ->
-            emitBucket(bucket, out)
+            emitBucket(bucket, out, eosMaxFrame)
             currentBucket = null
         }
         return out
@@ -583,18 +616,20 @@ internal class StarRangeAdjuster(
     private fun processAfterOnset(
         event: BridgeEvent.RangeStart,
         out: MutableList<BridgeEvent.RangeStart>,
+        eosMaxFrame: Long? = null,
     ) {
         if (!isGridMarker(event.markerInFrames)) {
             currentBucket?.let { bucket ->
-                emitBucket(bucket, out)
+                emitBucket(bucket, out, eosMaxFrame)
                 currentBucket = null
             }
             val marker = event.markerInFrames.toLong()
+            val boundedMarker = if (eosMaxFrame != null) minOf(marker, eosMaxFrame) else marker
             val floor = lastEmittedFrame
-            val emitted = if (floor != null && prevBucketEnd != null && marker <= floor) {
+            val emitted = if (floor != null && prevBucketEnd != null && boundedMarker <= floor) {
                 floor + 1L
             } else {
-                marker
+                boundedMarker
             }
             lastEmittedFrame = maxOf(floor ?: 0L, emitted)
             val clampedInt = emitted.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -602,8 +637,7 @@ internal class StarRangeAdjuster(
             return
         }
 
-        val step = stepFrames.toLong()
-        val bucketFrame = bucketFrameFor(event.markerInFrames.toLong(), step)
+        val bucketFrame = bucketFrameFor(event.markerInFrames.toLong(), exactStepFrames)
         val existing = currentBucket
         when {
             existing == null -> {
@@ -613,7 +647,7 @@ internal class StarRangeAdjuster(
                 existing.events.add(event)
             }
             bucketFrame > existing.bucketFrame -> {
-                emitBucket(existing, out)
+                emitBucket(existing, out, eosMaxFrame)
                 currentBucket = PendingBucket(bucketFrame = bucketFrame, events = mutableListOf(event))
             }
             else -> {
@@ -625,13 +659,18 @@ internal class StarRangeAdjuster(
     private fun emitBucket(
         bucket: PendingBucket,
         out: MutableList<BridgeEvent.RangeStart>,
+        eosMaxFrame: Long? = null,
     ) {
         val events = bucket.events
         val n = events.size
         if (n == 0) return
 
         val step = stepFrames.toLong()
-        val bucketEnd = bucket.bucketFrame
+        val bucketEnd = if (eosMaxFrame != null) {
+            minOf(bucket.bucketFrame, eosMaxFrame)
+        } else {
+            bucket.bucketFrame
+        }
         val rawBucketStart = if (prevBucketEnd == null) {
             val bucketFloor = (bucketEnd - step).coerceAtLeast(0L)
             val baseStart = firstActiveFrame?.coerceAtLeast(bucketFloor) ?: (bucketEnd - step / 2L).coerceAtLeast(0L)
@@ -665,11 +704,12 @@ internal class StarRangeAdjuster(
             val rawFrame = bucketStart + (cumWeight * span) / safeTotalWeight
             val minAllowed = prevWordFrame?.let { it + 1L } ?: bucketStart
             val maxAllowed = bucketEnd - (n - i).toLong()
-            val frame = if (minAllowed <= maxAllowed) {
+            val unBoundedFrame = if (minAllowed <= maxAllowed) {
                 rawFrame.coerceIn(minAllowed, maxAllowed)
             } else {
                 minAllowed
             }
+            val frame = unBoundedFrame
             val frameInt = frame.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val ev = events[i]
             out.add(if (frameInt == ev.markerInFrames) ev else ev.copy(markerInFrames = frameInt))
@@ -722,8 +762,8 @@ internal class StarRangeAdjuster(
                 MlKitVoiceRepository.extractStarToken(voiceName) != null
         }
 
-        private fun bucketFrameFor(marker: Long, step: Long): Long =
-            ((marker + step / 2L) / step) * step
+        private fun bucketFrameFor(marker: Long, exactStep: Double): Long =
+            (round(marker.toDouble() / exactStep) * exactStep).roundToLong()
 
         private fun maxNormalizedSampleSquare(
             buffer: ByteArray,
@@ -1122,16 +1162,32 @@ class GoogleTtsPcmBridge(
             }
         }
 
-        val normalizedRate = (speechRate / 100f).coerceIn(MIN_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
-        val normalizedPitch = (pitch / 100f).coerceIn(MIN_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
-        val useTextProto = GoogleTtsTextProto.shouldUseTextProto(rawText, multiSentenceProsodyEnabled)
+        val chunks = splitIntoUtteranceChunks(rawText, targetLocale)
+        if (chunks.isEmpty()) {
+            if (!sink.hasStarted()) {
+                sink.start(DEFAULT_SAMPLE_RATE_HZ, AudioFormat.ENCODING_PCM_16BIT, DEFAULT_CHANNEL_COUNT)
+            }
+            finishDone()
+            return
+        }
 
-        synthesizeWithFallback(
-            rawText = rawText,
+        if (shutdownFlag) {
+            finishError(TextToSpeech.ERROR_SERVICE)
+            return
+        }
+        if (stopGeneration.get() != startStopGeneration) {
+            finishDone()
+            return
+        }
+
+        val normalizedPitch = (pitch / 100f).coerceIn(MIN_LEGACY_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
+
+        synthesizeChunksWithFallback(
+            chunks = chunks,
             matchedVoiceName = matchedVoice.name,
-            normalizedRate = normalizedRate,
+            speechRate = speechRate,
             normalizedPitch = normalizedPitch,
-            useTextProto = useTextProto,
+            multiSentenceProsodyEnabled = multiSentenceProsodyEnabled,
             sink = sink,
             terminalCalled = terminalCalled,
             initialHandle = handle,
@@ -1147,6 +1203,7 @@ class GoogleTtsPcmBridge(
                 }.getOrNull()
             },
             isStopOrShutdown = { shutdownFlag || stopGeneration.get() != startStopGeneration },
+            isShutdown = { shutdownFlag },
             onFallbackWarning = { bridgeWarn(it) },
         )
     }
@@ -1176,12 +1233,417 @@ class GoogleTtsPcmBridge(
         const val DISABLE_VOICE_FALLBACK_KEY = "com.google.android.tts:DisableVoiceSelectionFallback"
         const val DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val DEFAULT_CHANNEL_COUNT = 1
+        const val MAX_SUB_UTTERANCE_CHARS = 160
         private const val TAG = "GoogleTtsPcmBridge"
         private const val INIT_TIMEOUT_MS = 10_000L
         private const val EVENT_POLL_TIMEOUT_MS = 60_000L
-        private const val MIN_PROSODY_FACTOR = 0.1f
+        private const val MIN_LEGACY_PROSODY_FACTOR = 0.1f
         private const val MAX_PROSODY_FACTOR = 4.0f
+        private const val MIN_LEGACY_RATE_PERCENT = 10
+        private const val MAX_PROSODY_RATE_PERCENT = 400
         private const val MAX_TAIL_READ_BUFFER_BYTES = 16_384L
+
+        private val TITLE_ABBREVIATIONS = setOf(
+            "mr", "mrs", "ms", "mx", "dr", "prof", "sr", "jr", "st", "rev", "fr", "br", "msgr",
+            "gen", "col", "maj", "capt", "lt", "sgt", "cpl", "adm", "gov", "sen", "rep", "pres",
+            "hon", "messrs", "mmes", "vs", "etc", "eg", "ie", "al", "fig", "no", "vol", "pp",
+            "ed", "inc", "ltd", "corp", "co", "jan", "feb", "mar", "apr", "aug", "sep", "sept",
+            "oct", "nov", "dec", "ave", "blvd", "rd", "ln", "apt", "dept", "est", "approx",
+        )
+
+        internal fun googleTtsLegacyEffectiveRate(speechRatePercent: Int): Float {
+            return if (speechRatePercent < 100) {
+                0.5f + ((maxOf(speechRatePercent, 20) - 20) / 80f) * 0.5f
+            } else {
+                1.0f + ((minOf(speechRatePercent, 400) - 100) / 300f) * 3.0f
+            }
+        }
+
+        internal fun prosodyRateForEngine(speechRatePercent: Int, withTextProto: Boolean): Float {
+            val raw = speechRatePercent / 100f
+            return if (withTextProto) {
+                raw.coerceIn(GoogleTtsTextProto.MIN_SPEECH_RATE, GoogleTtsTextProto.MAX_SPEECH_RATE)
+            } else {
+                val clampedPercent = speechRatePercent.coerceIn(MIN_LEGACY_RATE_PERCENT, MAX_PROSODY_RATE_PERCENT)
+                var adjusted = raw.coerceIn(MIN_LEGACY_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
+                if ((adjusted * 100f).toInt() < clampedPercent) {
+                    adjusted = Math.nextUp(adjusted)
+                }
+                adjusted
+            }
+        }
+
+        internal fun effectiveSpeechRate(speechRatePercent: Int, withTextProto: Boolean): Float {
+            return if (withTextProto) {
+                (speechRatePercent / 100f).coerceIn(
+                    GoogleTtsTextProto.MIN_SPEECH_RATE,
+                    GoogleTtsTextProto.MAX_SPEECH_RATE,
+                )
+            } else {
+                googleTtsLegacyEffectiveRate(speechRatePercent)
+            }
+        }
+
+        internal fun scaleMarkerFrames(markerInFrames: Int, effectiveRate: Float): Int {
+            if (markerInFrames <= 0) return markerInFrames
+            val safeRate = if (effectiveRate.isFinite() && effectiveRate > 0f) effectiveRate else 1.0f
+            if (safeRate == 1.0f) return markerInFrames
+            return (markerInFrames.toDouble() / safeRate.toDouble())
+                .roundToLong()
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+        }
+
+        internal fun splitIntoUtteranceChunks(
+            rawText: String,
+            locale: Locale = Locale.getDefault(),
+            maxChunkChars: Int = MAX_SUB_UTTERANCE_CHARS,
+        ): List<UtteranceChunk> {
+            if (rawText.isBlank()) return emptyList()
+            if (GoogleTtsTextProto.isSsml(rawText)) {
+                return listOf(UtteranceChunk(text = rawText, charStart = 0, charEnd = rawText.length))
+            }
+
+            val safeMax = maxChunkChars.coerceAtLeast(1)
+            val result = mutableListOf<UtteranceChunk>()
+            val paragraphs = splitParagraphs(rawText)
+            for (paragraph in paragraphs) {
+                val paraText = paragraph.text
+                val baseOffset = paragraph.charStart
+                val sentenceIterator = BreakIterator.getSentenceInstance(locale)
+                sentenceIterator.setText(paraText)
+
+                var sentStart = sentenceIterator.first()
+                var sentEnd = sentenceIterator.next()
+                while (sentEnd != BreakIterator.DONE) {
+                    while (
+                        sentEnd != BreakIterator.DONE &&
+                        (
+                            shouldMergeAbbreviationBreak(paraText, sentStart, sentEnd) ||
+                                shouldMergeNumberedListBreak(paraText, sentStart, sentEnd)
+                            )
+                    ) {
+                        sentEnd = sentenceIterator.next()
+                    }
+                    val resolvedEnd = if (sentEnd == BreakIterator.DONE) paraText.length else sentEnd
+                    val trimmed = trimSpan(paraText, sentStart, resolvedEnd)
+                    if (trimmed != null) {
+                        if (trimmed.text.length <= safeMax) {
+                            result += UtteranceChunk(
+                                text = trimmed.text,
+                                charStart = baseOffset + trimmed.charStart,
+                                charEnd = baseOffset + trimmed.charEnd,
+                            )
+                        } else {
+                            val beforeSize = result.size
+                            splitLongSpan(
+                                rawText = paraText,
+                                start = trimmed.charStart,
+                                end = trimmed.charEnd,
+                                maxChunkChars = safeMax,
+                                locale = locale,
+                                out = result,
+                            )
+                            for (i in beforeSize until result.size) {
+                                val chunk = result[i]
+                                result[i] = chunk.copy(
+                                    charStart = baseOffset + chunk.charStart,
+                                    charEnd = baseOffset + chunk.charEnd,
+                                )
+                            }
+                        }
+                    }
+                    if (sentEnd == BreakIterator.DONE) break
+                    sentStart = sentEnd
+                    sentEnd = sentenceIterator.next()
+                }
+            }
+            return result
+        }
+
+        /**
+         * Pre-splits plain text at double-newline paragraph boundaries (`>= 2 '\n'` separated only
+         * by horizontal whitespace or `'\r'`, matching Google TTS native `sentence_boundary2.cc`
+         * `Forced split: double newline`) while preserving exact `rawText` offsets.
+         */
+        private fun splitParagraphs(rawText: String): List<UtteranceChunk> {
+            val paragraphs = mutableListOf<UtteranceChunk>()
+            val len = rawText.length
+            var paraStart = 0
+            var i = 0
+            while (i < len) {
+                if (rawText[i] == '\n') {
+                    var j = i + 1
+                    while (j < len && isHorizontalWhitespaceOrCr(rawText[j])) {
+                        j++
+                    }
+                    if (j < len && rawText[j] == '\n') {
+                        var breakEnd = j + 1
+                        while (breakEnd < len) {
+                            var k = breakEnd
+                            while (k < len && isHorizontalWhitespaceOrCr(rawText[k])) {
+                                k++
+                            }
+                            if (k < len && rawText[k] == '\n') {
+                                breakEnd = k + 1
+                            } else {
+                                break
+                            }
+                        }
+                        trimSpan(rawText, paraStart, i)?.let { paragraphs += it }
+                        paraStart = breakEnd
+                        i = breakEnd
+                        continue
+                    }
+                }
+                i++
+            }
+            trimSpan(rawText, paraStart, len)?.let { paragraphs += it }
+            return paragraphs
+        }
+
+        private fun isHorizontalWhitespaceOrCr(ch: Char): Boolean =
+            ch == '\r' || ch == '\t' || ch == ' ' || Character.getType(ch) == Character.SPACE_SEPARATOR.toInt()
+
+        private fun trimSpan(rawText: String, start: Int, end: Int): UtteranceChunk? {
+            var s = start.coerceIn(0, rawText.length)
+            var e = end.coerceIn(s, rawText.length)
+            while (s < e && rawText[s].isWhitespace()) s++
+            while (e > s && rawText[e - 1].isWhitespace()) e--
+            if (s >= e) return null
+            return UtteranceChunk(
+                text = rawText.substring(s, e),
+                charStart = s,
+                charEnd = e,
+            )
+        }
+
+        private fun splitLongSpan(
+            rawText: String,
+            start: Int,
+            end: Int,
+            maxChunkChars: Int,
+            locale: Locale,
+            out: MutableList<UtteranceChunk>,
+        ) {
+            var cursor = trimSpan(rawText, start, end) ?: return
+            val wordIterator by lazy(LazyThreadSafetyMode.NONE) {
+                BreakIterator.getWordInstance(locale).apply { setText(rawText) }
+            }
+            val charIterator by lazy(LazyThreadSafetyMode.NONE) {
+                BreakIterator.getCharacterInstance(locale).apply { setText(rawText) }
+            }
+
+            while (cursor.text.length > maxChunkChars) {
+                val s = cursor.charStart
+                val e = cursor.charEnd
+                val limit = minOf(e, s + maxChunkChars)
+                val splitAt = findBestSplitPoint(
+                    rawText = rawText,
+                    start = s,
+                    end = e,
+                    limit = limit,
+                    maxChunkChars = maxChunkChars,
+                    wordIterator = { wordIterator },
+                    charIterator = { charIterator },
+                )
+                trimSpan(rawText, s, splitAt)?.let { out += it }
+                cursor = trimSpan(rawText, splitAt, e) ?: return
+            }
+            out += cursor
+        }
+
+        private fun findBestSplitPoint(
+            rawText: String,
+            start: Int,
+            end: Int,
+            limit: Int,
+            maxChunkChars: Int,
+            wordIterator: () -> BreakIterator,
+            charIterator: () -> BreakIterator,
+        ): Int {
+            val minPreferredClauseEnd = minOf(limit, start + maxOf(1, maxChunkChars / 4))
+            var fallbackEarlyClauseSplit: Int? = null
+            for (i in (limit - 1) downTo start) {
+                if (isClauseSplitChar(rawText, i, start, end)) {
+                    var splitEnd = i + 1
+                    while (splitEnd < limit && isClosingPunctuation(rawText[splitEnd])) {
+                        splitEnd++
+                    }
+                    if (splitEnd > start && splitEnd <= limit) {
+                        if (splitEnd >= minPreferredClauseEnd) {
+                            return splitEnd
+                        }
+                        if (fallbackEarlyClauseSplit == null) {
+                            fallbackEarlyClauseSplit = splitEnd
+                        }
+                    }
+                }
+            }
+
+            if (limit < end && rawText[limit].isWhitespace() &&
+                !(limit > start && rawText[limit - 1] == '.' && isAbbreviationPeriod(rawText, limit - 1, start))
+            ) {
+                return limit
+            }
+            var abbreviationWhitespaceFallback: Int? = null
+            for (i in (limit - 1) downTo (start + 1)) {
+                if (rawText[i].isWhitespace()) {
+                    if (rawText[i - 1] == '.' && isAbbreviationPeriod(rawText, i - 1, start)) {
+                        if (abbreviationWhitespaceFallback == null) {
+                            abbreviationWhitespaceFallback = i
+                        }
+                        continue
+                    }
+                    return i
+                }
+            }
+
+            if (fallbackEarlyClauseSplit != null) {
+                return fallbackEarlyClauseSplit
+            }
+
+            if (limit < end && rawText[limit].isWhitespace()) {
+                return limit
+            }
+            if (abbreviationWhitespaceFallback != null) {
+                return abbreviationWhitespaceFallback
+            }
+
+            val wordIter = wordIterator()
+            val wordBoundary = wordIter.preceding(minOf(limit + 1, rawText.length))
+            if (wordBoundary != BreakIterator.DONE && wordBoundary > start && wordBoundary <= limit) {
+                return wordBoundary
+            }
+
+            val charIter = charIterator()
+            val charBoundary = charIter.preceding(minOf(limit + 1, rawText.length))
+            if (charBoundary != BreakIterator.DONE && charBoundary > start && charBoundary <= limit) {
+                return charBoundary
+            }
+
+            var safeLimit = limit.coerceIn(start + 1, end)
+            if (safeLimit > start + 1 &&
+                safeLimit < end &&
+                Character.isHighSurrogate(rawText[safeLimit - 1]) &&
+                Character.isLowSurrogate(rawText[safeLimit])
+            ) {
+                safeLimit--
+            }
+            return safeLimit
+        }
+
+        private fun isClauseSplitChar(text: String, index: Int, spanStart: Int, spanEnd: Int): Boolean {
+            return when (text[index]) {
+                '\n', '\r', ';', '；', '、', '，', '：', '。', '！', '？', '—', '–' -> true
+                ',' -> {
+                    val prevIsDigit = index > 0 && text[index - 1].isDigit()
+                    val nextIsDigit = index + 1 < spanEnd && text[index + 1].isDigit()
+                    !(prevIsDigit && nextIsDigit)
+                }
+                ':' -> {
+                    val prevIsDigit = index > 0 && text[index - 1].isDigit()
+                    val nextIsDigit = index + 1 < spanEnd && text[index + 1].isDigit()
+                    !(prevIsDigit && nextIsDigit)
+                }
+                '.' -> {
+                    val next = if (index + 1 < spanEnd) text[index + 1] else null
+                    val atBoundary = next == null || next.isWhitespace() || isClosingPunctuation(next)
+                    atBoundary &&
+                        !isAbbreviationPeriod(text, index, spanStart) &&
+                        !isNumberedListPrefixPeriod(text, index)
+                }
+                '!', '?' -> {
+                    val next = if (index + 1 < spanEnd) text[index + 1] else null
+                    next == null || next.isWhitespace() || isClosingPunctuation(next)
+                }
+                else -> false
+            }
+        }
+
+        internal fun shouldMergeAbbreviationBreak(rawText: String, spanStart: Int, sentEnd: Int): Boolean {
+            if (sentEnd >= rawText.length) return false
+            var idx = sentEnd - 1
+            while (idx >= spanStart && (rawText[idx].isWhitespace() || isClosingPunctuation(rawText[idx]))) {
+                idx--
+            }
+            if (idx < spanStart) return false
+            return rawText[idx] == '.' && isAbbreviationPeriod(rawText, idx, spanStart)
+        }
+
+        internal fun shouldMergeNumberedListBreak(rawText: String, spanStart: Int, sentEnd: Int): Boolean {
+            if (sentEnd >= rawText.length) return false
+            var idx = sentEnd - 1
+            var sawHorizontalSpaceAfterDot = false
+            while (idx >= spanStart && isHorizontalWhitespaceOrCr(rawText[idx])) {
+                sawHorizontalSpaceAfterDot = true
+                idx--
+            }
+            if (!sawHorizontalSpaceAfterDot || idx < spanStart || rawText[idx] != '.') {
+                return false
+            }
+            if (!isNumberedListPrefixPeriod(rawText, idx)) {
+                return false
+            }
+            var nextIdx = sentEnd
+            while (nextIdx < rawText.length && isOpeningPunctuation(rawText[nextIdx])) {
+                nextIdx++
+            }
+            return nextIdx < rawText.length && rawText[nextIdx].isLetterOrDigit()
+        }
+
+        private fun isNumberedListPrefixPeriod(text: String, dotIndex: Int): Boolean {
+            if (dotIndex <= 0 || dotIndex >= text.length || text[dotIndex] != '.') return false
+            var numStart = dotIndex
+            while (numStart > 0 && text[numStart - 1].isDigit()) {
+                numStart--
+            }
+            val digitCount = dotIndex - numStart
+            if (digitCount !in 1..3) return false
+
+            var linePos = numStart - 1
+            while (linePos >= 0 && text[linePos] != '\n') {
+                if (!isHorizontalWhitespaceOrCr(text[linePos])) {
+                    return false
+                }
+                linePos--
+            }
+            return true
+        }
+
+        private fun isAbbreviationPeriod(text: String, index: Int, spanStart: Int): Boolean {
+            if (index <= spanStart || text[index] != '.') return false
+            var wordStart = index
+            while (wordStart > spanStart && text[wordStart - 1].isLetter()) {
+                wordStart--
+            }
+            if (wordStart == index) return false
+            if (wordStart > spanStart && text[wordStart - 1] == '.') {
+                return true
+            }
+            if (wordStart == spanStart || !text[wordStart - 1].isLetterOrDigit()) {
+                val word = text.substring(wordStart, index)
+                if (word.length == 1 && word[0].isUpperCase()) {
+                    return true
+                }
+                if (word.lowercase(Locale.ROOT) in TITLE_ABBREVIATIONS) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun isOpeningPunctuation(ch: Char): Boolean =
+            ch == '"' || ch == '\'' || ch == '(' || ch == '[' || ch == '{' ||
+                ch == '“' || ch == '‘' || ch == '«' || ch == '‹' ||
+                ch == '「' || ch == '『' || ch == '（' || ch == '《' ||
+                ch == '〈' || ch == '【' || ch == '〔' || ch == '｛'
+
+        private fun isClosingPunctuation(ch: Char): Boolean =
+            ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '}' ||
+                ch == '”' || ch == '’' || ch == '»' || ch == '›' ||
+                ch == '」' || ch == '』' || ch == '）' || ch == '》' ||
+                ch == '〉' || ch == '】' || ch == '〕' || ch == '｝'
 
         private fun Voice.toCandidate(): GoogleVoiceCandidate = GoogleVoiceCandidate(
             name = name,
@@ -1250,6 +1712,409 @@ class GoogleTtsPcmBridge(
             return matched
         }
 
+        private class ChunkSynthesisSink(
+            private val parentSink: SynthesisSink,
+            private val chunk: UtteranceChunk,
+            private val cumulativeStreamedFrames: Long,
+            private val globalStarted: AtomicBoolean,
+            private val lastEmittedGlobalFrame: AtomicLong,
+        ) : SynthesisSink {
+            private var subStarted = false
+            private var subFinished = false
+            var subErrorCode: Int? = null
+                private set
+            var sinkWriteFailed: Boolean = false
+                private set
+
+            override val maxBufferSize: Int
+                get() = parentSink.maxBufferSize
+
+            override fun start(sampleRateInHz: Int, audioFormat: Int, channelCount: Int): Int {
+                subStarted = true
+                if (globalStarted.compareAndSet(false, true)) {
+                    val rc = parentSink.start(sampleRateInHz, audioFormat, channelCount)
+                    if (rc != TextToSpeech.SUCCESS) {
+                        sinkWriteFailed = true
+                    }
+                    return rc
+                }
+                return if (parentSink.hasFinished()) {
+                    sinkWriteFailed = true
+                    TextToSpeech.ERROR
+                } else {
+                    TextToSpeech.SUCCESS
+                }
+            }
+
+            override fun audioAvailable(buffer: ByteArray, offset: Int, length: Int): Int {
+                val rc = parentSink.audioAvailable(buffer, offset, length)
+                if (rc != TextToSpeech.SUCCESS) {
+                    sinkWriteFailed = true
+                }
+                return rc
+            }
+
+            override fun rangeStart(markerInFrames: Int, start: Int, end: Int) {
+                val translatedStart = (start + chunk.charStart).coerceIn(chunk.charStart, chunk.charEnd)
+                val translatedEnd = (end + chunk.charStart).coerceIn(translatedStart, chunk.charEnd)
+                val rawGlobalFrame = (cumulativeStreamedFrames + markerInFrames.toLong()).coerceAtLeast(0L)
+                val prevGlobal = lastEmittedGlobalFrame.get()
+                val monotonicFrame = if (prevGlobal >= 0L && rawGlobalFrame <= prevGlobal) {
+                    prevGlobal + 1L
+                } else {
+                    rawGlobalFrame
+                }
+                val clampedGlobal = monotonicFrame.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                lastEmittedGlobalFrame.set(clampedGlobal.toLong())
+                parentSink.rangeStart(clampedGlobal, translatedStart, translatedEnd)
+            }
+
+            override fun done(): Int {
+                subFinished = true
+                return TextToSpeech.SUCCESS
+            }
+
+            override fun error(errorCode: Int) {
+                subErrorCode = errorCode
+                subFinished = true
+            }
+
+            override fun hasStarted(): Boolean = subStarted
+
+            override fun hasFinished(): Boolean = subFinished || parentSink.hasFinished()
+        }
+
+        internal fun synthesizeChunksWithFallback(
+            chunks: List<UtteranceChunk>,
+            matchedVoiceName: String,
+            speechRate: Int,
+            normalizedPitch: Float,
+            multiSentenceProsodyEnabled: Boolean,
+            sink: SynthesisSink,
+            terminalCalled: AtomicBoolean = AtomicBoolean(false),
+            initialHandle: BridgeTtsHandle?,
+            initialVoiceBound: Boolean = initialHandle != null,
+            activeUtterances: ConcurrentHashMap<String, UtteranceSession>,
+            ensureHandle: () -> BridgeTtsHandle?,
+            invalidateHandle: (BridgeTtsHandle?) -> Unit,
+            createTempFile: () -> File?,
+            isStopOrShutdown: () -> Boolean,
+            isShutdown: () -> Boolean = { false },
+            onFallbackWarning: (String) -> Unit = { bridgeWarn(it) },
+            pollTimeoutMs: Long = EVENT_POLL_TIMEOUT_MS,
+            utteranceIdFactory: () -> String = { UUID.randomUUID().toString() },
+        ) {
+            fun finishGlobalDone() {
+                if (terminalCalled.compareAndSet(false, true) && !sink.hasFinished()) {
+                    sink.done()
+                }
+            }
+
+            fun finishGlobalError(errorCode: Int) {
+                if (terminalCalled.compareAndSet(false, true) && !sink.hasFinished()) {
+                    sink.error(errorCode)
+                }
+            }
+
+            if (chunks.isEmpty()) {
+                if (!sink.hasStarted()) {
+                    sink.start(DEFAULT_SAMPLE_RATE_HZ, AudioFormat.ENCODING_PCM_16BIT, DEFAULT_CHANNEL_COUNT)
+                }
+                finishGlobalDone()
+                return
+            }
+
+            var activeHandle: BridgeTtsHandle? = initialHandle
+            var voiceBoundOnActiveEngine = initialHandle != null && initialVoiceBound
+
+            fun invalidateActiveHandle(deadHandle: BridgeTtsHandle?) {
+                invalidateHandle(deadHandle)
+                if (deadHandle == null || activeHandle === deadHandle) {
+                    activeHandle = null
+                }
+                voiceBoundOnActiveEngine = false
+            }
+
+            val globalStarted = AtomicBoolean(sink.hasStarted())
+            val lastEmittedGlobalFrame = AtomicLong(-1L)
+            var cumulativeStreamedFrames = 0L
+
+            for (chunk in chunks) {
+                if (terminalCalled.get() || sink.hasFinished()) {
+                    finishGlobalDone()
+                    return
+                }
+                if (isShutdown()) {
+                    if (sink.hasStarted()) {
+                        finishGlobalDone()
+                    } else {
+                        finishGlobalError(TextToSpeech.ERROR_SERVICE)
+                    }
+                    return
+                }
+                if (isStopOrShutdown()) {
+                    finishGlobalDone()
+                    return
+                }
+
+                val chunkUseTextProto = GoogleTtsTextProto.shouldUseTextProto(chunk.text, multiSentenceProsodyEnabled)
+                val chunkSink = ChunkSynthesisSink(
+                    parentSink = sink,
+                    chunk = chunk,
+                    cumulativeStreamedFrames = cumulativeStreamedFrames,
+                    globalStarted = globalStarted,
+                    lastEmittedGlobalFrame = lastEmittedGlobalFrame,
+                )
+                val attemptTerminalCalled = AtomicBoolean(false)
+                var chunkFrames = 0L
+                var chunkStopped = false
+                var chunkInterrupted = false
+
+                runSynthesisWithTextProtoFallback(
+                    useTextProto = chunkUseTextProto,
+                    sink = chunkSink,
+                    terminalCalled = attemptTerminalCalled,
+                    isCancelledOrShutdown = isStopOrShutdown,
+                    onFallbackWarning = onFallbackWarning,
+                ) { withTextProto ->
+                    if (isShutdown()) {
+                        return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                            errorCode = TextToSpeech.ERROR_SERVICE,
+                            canFallback = false,
+                        )
+                    }
+                    if (isStopOrShutdown()) {
+                        chunkStopped = true
+                        return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Completed
+                    }
+
+                    var currentHandle = activeHandle
+                    if (currentHandle == null) {
+                        voiceBoundOnActiveEngine = false
+                        currentHandle = ensureHandle()
+                        activeHandle = currentHandle
+                    }
+                    if (currentHandle == null) {
+                        voiceBoundOnActiveEngine = false
+                        return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                            errorCode = TextToSpeech.ERROR_SERVICE,
+                            canFallback = false,
+                        )
+                    }
+
+                    if (!voiceBoundOnActiveEngine) {
+                        if (!currentHandle.bindVoice(matchedVoiceName)) {
+                            bridgeWarn("setVoice($matchedVoiceName) failed before synthesis (textProto=$withTextProto); rebinding once")
+                            invalidateActiveHandle(currentHandle)
+                            val rebound = ensureHandle()
+                            activeHandle = rebound
+                            voiceBoundOnActiveEngine = false
+                            if (rebound == null || !rebound.bindVoice(matchedVoiceName)) {
+                                voiceBoundOnActiveEngine = false
+                                return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                    errorCode = TextToSpeech.ERROR_SYNTHESIS,
+                                    canFallback = false,
+                                )
+                            }
+                            currentHandle = rebound
+                        }
+                        voiceBoundOnActiveEngine = true
+                    }
+
+                    val appliedProsodyRate = prosodyRateForEngine(speechRate, withTextProto)
+                    val effectiveRate = effectiveSpeechRate(speechRate, withTextProto)
+
+                    currentHandle.applyProsody(appliedProsodyRate, normalizedPitch)
+                    val textProtoBytes = if (withTextProto) {
+                        GoogleTtsTextProto.encode(
+                            text = chunk.text,
+                            speechRate = effectiveRate,
+                            pitch = normalizedPitch,
+                        )
+                    } else {
+                        null
+                    }
+
+                    val tempFile = createTempFile()
+                        ?: return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                            errorCode = TextToSpeech.ERROR_OUTPUT,
+                            canFallback = false,
+                        )
+
+                    val utteranceId = utteranceIdFactory()
+                    val session = UtteranceSession(rawText = chunk.text)
+                    activeUtterances[utteranceId] = session
+
+                    try {
+                        if (isShutdown()) {
+                            return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                errorCode = TextToSpeech.ERROR_SERVICE,
+                                canFallback = false,
+                            )
+                        }
+                        if (isStopOrShutdown() || session.cancelled.get()) {
+                            chunkStopped = true
+                            return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Completed
+                        }
+                        bridgeLog {
+                            Log.i(
+                                TAG,
+                                "synthesizeToFile start id=$utteranceId voice=$matchedVoiceName " +
+                                    "len=${chunk.text.length} offset=${chunk.charStart}..${chunk.charEnd} " +
+                                    "textProto=$withTextProto rate=$appliedProsodyRate effectiveRate=$effectiveRate pitch=$normalizedPitch",
+                            )
+                        }
+                        var enqueueStatus = currentHandle.synthesizeToFile(
+                            text = chunk.text,
+                            textProtoBytes = textProtoBytes,
+                            tempFile = tempFile,
+                            utteranceId = utteranceId,
+                        )
+                        var rebindVoiceBindFailed = false
+                        if (enqueueStatus != TextToSpeech.SUCCESS) {
+                            if (isShutdown()) {
+                                return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                    errorCode = TextToSpeech.ERROR_SERVICE,
+                                    canFallback = false,
+                                )
+                            }
+                            if (isStopOrShutdown() || session.cancelled.get()) {
+                                chunkStopped = true
+                                return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Completed
+                            }
+                            bridgeWarn("synthesizeToFile returned $enqueueStatus for id=$utteranceId (textProto=$withTextProto); rebinding once")
+                            invalidateActiveHandle(currentHandle)
+                            val rebound = ensureHandle()
+                            activeHandle = rebound
+                            voiceBoundOnActiveEngine = false
+                            if (rebound != null && rebound.bindVoice(matchedVoiceName)) {
+                                voiceBoundOnActiveEngine = true
+                                currentHandle = rebound
+                                rebound.applyProsody(appliedProsodyRate, normalizedPitch)
+                                if (isShutdown()) {
+                                    return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                        errorCode = TextToSpeech.ERROR_SERVICE,
+                                        canFallback = false,
+                                    )
+                                }
+                                if (isStopOrShutdown() || session.cancelled.get()) {
+                                    chunkStopped = true
+                                    return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Completed
+                                }
+                                enqueueStatus = rebound.synthesizeToFile(
+                                    text = chunk.text,
+                                    textProtoBytes = textProtoBytes,
+                                    tempFile = tempFile,
+                                    utteranceId = utteranceId,
+                                )
+                            } else {
+                                voiceBoundOnActiveEngine = false
+                                rebindVoiceBindFailed = true
+                            }
+                        }
+                        if (enqueueStatus != TextToSpeech.SUCCESS) {
+                            if (isShutdown()) {
+                                return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                    errorCode = TextToSpeech.ERROR_SERVICE,
+                                    canFallback = false,
+                                )
+                            }
+                            if (isStopOrShutdown() || session.cancelled.get()) {
+                                chunkStopped = true
+                                return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Completed
+                            }
+                            bridgeWarn("synthesizeToFile failed id=$utteranceId status=$enqueueStatus textProto=$withTextProto")
+                            return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
+                                errorCode = TextToSpeech.ERROR_SYNTHESIS,
+                                canFallback = withTextProto &&
+                                    !rebindVoiceBindFailed &&
+                                    !session.cancelled.get() &&
+                                    !isStopOrShutdown(),
+                            )
+                        }
+
+                        val boundHandle = currentHandle
+                        val started = chunkSink.hasStarted()
+                        var deferredPreStartErrorCode: Int? = null
+                        chunkFrames = 0L
+                        driveSynthesisEvents(
+                            queue = session.queue,
+                            sink = chunkSink,
+                            initialStarted = started,
+                            tempFile = tempFile,
+                            voiceName = matchedVoiceName,
+                            effectiveRate = effectiveRate,
+                            isCancelled = { session.cancelled.get() || isStopOrShutdown() },
+                            onCancelEngine = {
+                                session.cancelled.set(true)
+                                boundHandle.stop()
+                            },
+                            onTimeout = {
+                                bridgeWarn(
+                                    "Synthesis poll timeout id=$utteranceId voice=$matchedVoiceName " +
+                                        "len=${chunk.text.length} fileLen=${tempFile.length()}",
+                                )
+                                invalidateActiveHandle(boundHandle)
+                            },
+                            onBeforePreStartError = if (withTextProto) {
+                                { code ->
+                                    if (session.cancelled.get() || isStopOrShutdown()) {
+                                        false
+                                    } else {
+                                        deferredPreStartErrorCode = code
+                                        true
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            flushOrderDetector = { session.flushOrderDetector() },
+                            onStopped = { chunkStopped = true },
+                            onFramesCompleted = { frames -> chunkFrames = frames },
+                            terminalCalled = attemptTerminalCalled,
+                            pollTimeoutMs = pollTimeoutMs,
+                        )
+                        val deferredError = deferredPreStartErrorCode
+                        if (deferredError != null) {
+                            SynthesisAttemptResult.Failed(
+                                errorCode = deferredError,
+                                canFallback = !session.cancelled.get() && !isStopOrShutdown(),
+                            )
+                        } else {
+                            SynthesisAttemptResult.Completed
+                        }
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        chunkInterrupted = true
+                        if (attemptTerminalCalled.compareAndSet(false, true) && !chunkSink.hasFinished()) {
+                            chunkSink.done()
+                        }
+                        SynthesisAttemptResult.Completed
+                    } finally {
+                        activeUtterances.remove(utteranceId)
+                        runCatching { tempFile.delete() }.let { }
+                    }
+                }
+
+                val chunkError = chunkSink.subErrorCode
+                if (chunkError != null) {
+                    finishGlobalError(chunkError)
+                    return
+                }
+                if (isShutdown() && !sink.hasStarted()) {
+                    finishGlobalError(TextToSpeech.ERROR_SERVICE)
+                    return
+                }
+                if (chunkStopped || chunkInterrupted || chunkSink.sinkWriteFailed || isStopOrShutdown()) {
+                    finishGlobalDone()
+                    return
+                }
+                cumulativeStreamedFrames += chunkFrames
+            }
+
+            finishGlobalDone()
+        }
+
         internal fun synthesizeWithFallback(
             rawText: String,
             matchedVoiceName: String,
@@ -1265,193 +2130,36 @@ class GoogleTtsPcmBridge(
             invalidateHandle: (BridgeTtsHandle?) -> Unit,
             createTempFile: () -> File?,
             isStopOrShutdown: () -> Boolean,
+            isShutdown: () -> Boolean = { false },
             onFallbackWarning: (String) -> Unit = { bridgeWarn(it) },
             pollTimeoutMs: Long = EVENT_POLL_TIMEOUT_MS,
             utteranceIdFactory: () -> String = { UUID.randomUUID().toString() },
         ) {
-            var activeHandle: BridgeTtsHandle? = initialHandle
-            var voiceBoundOnActiveEngine = initialHandle != null && initialVoiceBound
-
-            fun invalidateActiveHandle(deadHandle: BridgeTtsHandle?) {
-                invalidateHandle(deadHandle)
-                if (deadHandle == null || activeHandle === deadHandle) {
-                    activeHandle = null
-                }
-                voiceBoundOnActiveEngine = false
+            val speechRatePercent = if (normalizedRate.isFinite()) {
+                (normalizedRate * 100f).roundToInt()
+            } else {
+                100
             }
-
-            runSynthesisWithTextProtoFallback(
-                useTextProto = useTextProto,
+            synthesizeChunksWithFallback(
+                chunks = listOf(UtteranceChunk(text = rawText, charStart = 0, charEnd = rawText.length)),
+                matchedVoiceName = matchedVoiceName,
+                speechRate = speechRatePercent,
+                normalizedPitch = normalizedPitch,
+                multiSentenceProsodyEnabled = useTextProto,
                 sink = sink,
                 terminalCalled = terminalCalled,
-                isCancelledOrShutdown = isStopOrShutdown,
+                initialHandle = initialHandle,
+                initialVoiceBound = initialVoiceBound,
+                activeUtterances = activeUtterances,
+                ensureHandle = ensureHandle,
+                invalidateHandle = invalidateHandle,
+                createTempFile = createTempFile,
+                isStopOrShutdown = isStopOrShutdown,
+                isShutdown = isShutdown,
                 onFallbackWarning = onFallbackWarning,
-            ) { withTextProto ->
-                if (isStopOrShutdown()) {
-                    return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
-                        errorCode = TextToSpeech.ERROR_SERVICE,
-                        canFallback = false,
-                    )
-                }
-
-                var currentHandle = activeHandle
-                if (currentHandle == null) {
-                    voiceBoundOnActiveEngine = false
-                    currentHandle = ensureHandle()
-                    activeHandle = currentHandle
-                }
-                if (currentHandle == null) {
-                    voiceBoundOnActiveEngine = false
-                    return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
-                        errorCode = TextToSpeech.ERROR_SERVICE,
-                        canFallback = false,
-                    )
-                }
-
-                if (!voiceBoundOnActiveEngine) {
-                    if (!currentHandle.bindVoice(matchedVoiceName)) {
-                        bridgeWarn("setVoice($matchedVoiceName) failed before synthesis (textProto=$withTextProto); rebinding once")
-                        invalidateActiveHandle(currentHandle)
-                        val rebound = ensureHandle()
-                        activeHandle = rebound
-                        voiceBoundOnActiveEngine = false
-                        if (rebound == null || !rebound.bindVoice(matchedVoiceName)) {
-                            voiceBoundOnActiveEngine = false
-                            return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
-                                errorCode = TextToSpeech.ERROR_SYNTHESIS,
-                                canFallback = false,
-                            )
-                        }
-                        currentHandle = rebound
-                    }
-                    voiceBoundOnActiveEngine = true
-                }
-
-                currentHandle.applyProsody(normalizedRate, normalizedPitch)
-                val textProtoBytes = if (withTextProto) {
-                    GoogleTtsTextProto.encode(
-                        text = rawText,
-                        speechRate = normalizedRate,
-                        pitch = normalizedPitch,
-                    )
-                } else {
-                    null
-                }
-
-                val tempFile = createTempFile()
-                    ?: return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
-                        errorCode = TextToSpeech.ERROR_OUTPUT,
-                        canFallback = false,
-                    )
-
-                val utteranceId = utteranceIdFactory()
-                val session = UtteranceSession(rawText = rawText)
-                activeUtterances[utteranceId] = session
-
-                try {
-                    bridgeLog {
-                        Log.i(
-                            TAG,
-                            "synthesizeToFile start id=$utteranceId voice=$matchedVoiceName " +
-                                "len=${rawText.length} textProto=$withTextProto rate=$normalizedRate pitch=$normalizedPitch",
-                        )
-                    }
-                    var enqueueStatus = currentHandle.synthesizeToFile(
-                        text = rawText,
-                        textProtoBytes = textProtoBytes,
-                        tempFile = tempFile,
-                        utteranceId = utteranceId,
-                    )
-                    var rebindVoiceBindFailed = false
-                    if (enqueueStatus != TextToSpeech.SUCCESS) {
-                        bridgeWarn("synthesizeToFile returned $enqueueStatus for id=$utteranceId (textProto=$withTextProto); rebinding once")
-                        invalidateActiveHandle(currentHandle)
-                        val rebound = ensureHandle()
-                        activeHandle = rebound
-                        voiceBoundOnActiveEngine = false
-                        if (rebound != null && rebound.bindVoice(matchedVoiceName)) {
-                            voiceBoundOnActiveEngine = true
-                            currentHandle = rebound
-                            rebound.applyProsody(normalizedRate, normalizedPitch)
-                            enqueueStatus = rebound.synthesizeToFile(
-                                text = rawText,
-                                textProtoBytes = textProtoBytes,
-                                tempFile = tempFile,
-                                utteranceId = utteranceId,
-                            )
-                        } else {
-                            voiceBoundOnActiveEngine = false
-                            rebindVoiceBindFailed = true
-                        }
-                    }
-                    if (enqueueStatus != TextToSpeech.SUCCESS) {
-                        bridgeWarn("synthesizeToFile failed id=$utteranceId status=$enqueueStatus textProto=$withTextProto")
-                        return@runSynthesisWithTextProtoFallback SynthesisAttemptResult.Failed(
-                            errorCode = TextToSpeech.ERROR_SYNTHESIS,
-                            canFallback = withTextProto &&
-                                !rebindVoiceBindFailed &&
-                                !session.cancelled.get() &&
-                                !isStopOrShutdown(),
-                        )
-                    }
-
-                    val boundHandle = currentHandle
-                    val started = sink.hasStarted()
-                    var deferredPreStartErrorCode: Int? = null
-                    driveSynthesisEvents(
-                        queue = session.queue,
-                        sink = sink,
-                        initialStarted = started,
-                        tempFile = tempFile,
-                        voiceName = matchedVoiceName,
-                        isCancelled = { session.cancelled.get() },
-                        onCancelEngine = {
-                            session.cancelled.set(true)
-                            boundHandle.stop()
-                        },
-                        onTimeout = {
-                            bridgeWarn(
-                                "Synthesis poll timeout id=$utteranceId voice=$matchedVoiceName " +
-                                    "len=${rawText.length} fileLen=${tempFile.length()}",
-                            )
-                            invalidateActiveHandle(boundHandle)
-                        },
-                        onBeforePreStartError = if (withTextProto) {
-                            { code ->
-                                if (session.cancelled.get() || isStopOrShutdown()) {
-                                    false
-                                } else {
-                                    deferredPreStartErrorCode = code
-                                    true
-                                }
-                            }
-                        } else {
-                            null
-                        },
-                        flushOrderDetector = { session.flushOrderDetector() },
-                        terminalCalled = terminalCalled,
-                        pollTimeoutMs = pollTimeoutMs,
-                    )
-                    val deferredError = deferredPreStartErrorCode
-                    if (deferredError != null) {
-                        SynthesisAttemptResult.Failed(
-                            errorCode = deferredError,
-                            canFallback = !session.cancelled.get() && !isStopOrShutdown(),
-                        )
-                    } else {
-                        SynthesisAttemptResult.Completed
-                    }
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    if (terminalCalled.compareAndSet(false, true) && !sink.hasFinished()) {
-                        sink.done()
-                    }
-                    SynthesisAttemptResult.Completed
-                } finally {
-                    activeUtterances.remove(utteranceId)
-                    runCatching { tempFile.delete() }.let { }
-                }
-            }
+                pollTimeoutMs = pollTimeoutMs,
+                utteranceIdFactory = utteranceIdFactory,
+            )
         }
 
         internal fun runSynthesisWithTextProtoFallback(
@@ -1499,11 +2207,14 @@ class GoogleTtsPcmBridge(
             initialStarted: Boolean = sink.hasStarted(),
             tempFile: File? = null,
             voiceName: String? = null,
+            effectiveRate: Float = 1.0f,
             isCancelled: () -> Boolean,
             onCancelEngine: () -> Unit,
             onTimeout: () -> Unit = {},
             onBeforePreStartError: ((Int) -> Boolean)? = null,
             flushOrderDetector: () -> List<BridgeEvent.RangeStart> = { emptyList() },
+            onStopped: () -> Unit = {},
+            onFramesCompleted: (Long) -> Unit = {},
             terminalCalled: AtomicBoolean = AtomicBoolean(false),
             pollTimeoutMs: Long = EVENT_POLL_TIMEOUT_MS,
         ) {
@@ -1520,6 +2231,7 @@ class GoogleTtsPcmBridge(
             }
 
             var started = initialStarted
+            var sinkWriteError = false
             var streamedPcmBytes = 0L
             var currentSampleRateHz = DEFAULT_SAMPLE_RATE_HZ
             var currentAudioFormat = AudioFormat.ENCODING_PCM_16BIT
@@ -1531,6 +2243,7 @@ class GoogleTtsPcmBridge(
             val starRangeAdjuster = StarRangeAdjuster(
                 voiceName = voiceName,
                 initialSampleRateHz = currentSampleRateHz,
+                effectiveRate = effectiveRate,
             )
 
             fun emitAdjusted(events: List<BridgeEvent.RangeStart>) {
@@ -1542,11 +2255,17 @@ class GoogleTtsPcmBridge(
 
             fun submitRangeEvent(event: BridgeEvent.RangeStart) {
                 if (terminalCalled.get() || sink.hasFinished()) return
+                val scaledMarker = scaleMarkerFrames(event.markerInFrames, effectiveRate)
+                val scaledEvent = if (scaledMarker == event.markerInFrames) {
+                    event
+                } else {
+                    event.copy(markerInFrames = scaledMarker)
+                }
                 if (!started) {
-                    pendingPreStartEvents += event
+                    pendingPreStartEvents += scaledEvent
                     return
                 }
-                emitAdjusted(starRangeAdjuster.submitRangeStart(event))
+                emitAdjusted(starRangeAdjuster.submitRangeStart(scaledEvent))
             }
 
             fun flushPreStartEvents() {
@@ -1577,6 +2296,8 @@ class GoogleTtsPcmBridge(
                         audioFormat = currentAudioFormat,
                         channelCount = currentChannelCount,
                     )
+                } else {
+                    sinkWriteError = true
                 }
                 return rc
             }
@@ -1594,6 +2315,7 @@ class GoogleTtsPcmBridge(
                 val rc = sink.start(sampleRateHz, audioFormat, channelCount)
                 started = true
                 if (rc != TextToSpeech.SUCCESS) {
+                    sinkWriteError = true
                     pendingPreStartEvents.clear()
                     onCancelEngine()
                     finishDone()
@@ -1628,127 +2350,153 @@ class GoogleTtsPcmBridge(
                         rc
                     },
                 )
+            }.onFailure { err ->
+                bridgeWarn("streamWavTail failed: ${err.message}")
             }.getOrDefault(TextToSpeech.ERROR)
 
-            while (true) {
-                if (isCancelled()) {
-                    if (started) {
-                        flushAllRangeStarts()
-                    } else {
-                        pendingPreStartEvents.clear()
-                    }
-                    finishDone()
-                    break
-                }
-                val event = queue.poll(pollTimeoutMs, TimeUnit.MILLISECONDS)
-                if (event == null) {
-                    onTimeout()
-                    val wavInfo = tempFile?.let { runCatching { parseWavInfo(it) }.getOrNull() }
-                    if (wavInfo != null && wavInfo.dataSize > streamedPcmBytes) {
-                        bridgeWarn(
-                            "Recovering ${wavInfo.dataSize - streamedPcmBytes} WAV bytes from tempFile after poll timeout",
-                        )
-                        if (!ensureStarted(wavInfo.sampleRateHz, wavInfo.audioFormat, wavInfo.channelCount)) {
-                            break
-                        }
-                        val tailResult = streamWavTail(tempFile, wavInfo)
-                        if (tailResult == TextToSpeech.SUCCESS) {
+            try {
+                while (true) {
+                    if (isCancelled()) {
+                        onStopped()
+                        if (started) {
                             flushAllRangeStarts()
-                            finishDone()
-                            break
-                        }
-                    }
-                    pendingPreStartEvents.clear()
-                    finishError(TextToSpeech.ERROR_NETWORK_TIMEOUT)
-                    break
-                }
-                when (event) {
-                    is BridgeEvent.BeginSynthesis -> {
-                        if (!ensureStarted(event.sampleRateInHz, event.audioFormat, event.channelCount)) {
-                            break
-                        }
-                    }
-                    is BridgeEvent.AudioChunk -> {
-                        if (!ensureStarted(
-                                currentSampleRateHz,
-                                currentAudioFormat,
-                                currentChannelCount,
-                            )
-                        ) {
-                            break
-                        }
-                        val chunkResult = frameAligner.streamAligned(
-                            audio = event.audio,
-                            offset = 0,
-                            length = event.audio.size,
-                            maxBufferSize = sink.maxBufferSize,
-                            isCancelled = isCancelled,
-                            writeChunk = { buf, offset, len ->
-                                writeAudioChunkToSink(buf, offset, len)
-                            },
-                        )
-                        if (chunkResult == TextToSpeech.SUCCESS) {
-                            streamedPcmBytes += event.audio.size.toLong()
-                            emitAdjusted(starRangeAdjuster.drainReady())
                         } else {
                             pendingPreStartEvents.clear()
-                            onCancelEngine()
-                            finishDone()
-                            break
                         }
+                        finishDone()
+                        break
                     }
-                    is BridgeEvent.RangeStart -> {
-                        submitRangeEvent(event)
-                    }
-                    is BridgeEvent.Done -> {
+                    val event = queue.poll(pollTimeoutMs, TimeUnit.MILLISECONDS)
+                    if (event == null) {
+                        onTimeout()
                         val wavInfo = tempFile?.let { runCatching { parseWavInfo(it) }.getOrNull() }
                         if (wavInfo != null && wavInfo.dataSize > streamedPcmBytes) {
+                            bridgeWarn(
+                                "Recovering ${wavInfo.dataSize - streamedPcmBytes} WAV bytes from tempFile after poll timeout",
+                            )
                             if (!ensureStarted(wavInfo.sampleRateHz, wavInfo.audioFormat, wavInfo.channelCount)) {
                                 break
                             }
                             val tailResult = streamWavTail(tempFile, wavInfo)
-                            if (tailResult != TextToSpeech.SUCCESS) {
+                            if (tailResult == TextToSpeech.SUCCESS) {
+                                flushAllRangeStarts()
+                                finishDone()
+                                break
+                            }
+                            if (tailResult == TextToSpeech.STOPPED || isCancelled()) {
+                                onStopped()
                                 pendingPreStartEvents.clear()
                                 onCancelEngine()
                                 finishDone()
                                 break
                             }
                         }
-                        if (!ensureStarted(
-                                wavInfo?.sampleRateHz ?: currentSampleRateHz,
-                                wavInfo?.audioFormat ?: currentAudioFormat,
-                                wavInfo?.channelCount ?: currentChannelCount,
+                        pendingPreStartEvents.clear()
+                        finishError(TextToSpeech.ERROR_NETWORK_TIMEOUT)
+                        break
+                    }
+                    when (event) {
+                        is BridgeEvent.BeginSynthesis -> {
+                            if (!ensureStarted(event.sampleRateInHz, event.audioFormat, event.channelCount)) {
+                                break
+                            }
+                        }
+                        is BridgeEvent.AudioChunk -> {
+                            if (!ensureStarted(
+                                    currentSampleRateHz,
+                                    currentAudioFormat,
+                                    currentChannelCount,
+                                )
+                            ) {
+                                break
+                            }
+                            val chunkResult = frameAligner.streamAligned(
+                                audio = event.audio,
+                                offset = 0,
+                                length = event.audio.size,
+                                maxBufferSize = sink.maxBufferSize,
+                                isCancelled = isCancelled,
+                                writeChunk = { buf, offset, len ->
+                                    writeAudioChunkToSink(buf, offset, len)
+                                },
                             )
-                        ) {
+                            if (chunkResult == TextToSpeech.SUCCESS) {
+                                streamedPcmBytes += event.audio.size.toLong()
+                                emitAdjusted(starRangeAdjuster.drainReady())
+                            } else {
+                                if (isCancelled()) {
+                                    onStopped()
+                                }
+                                pendingPreStartEvents.clear()
+                                onCancelEngine()
+                                finishDone()
+                                break
+                            }
+                        }
+                        is BridgeEvent.RangeStart -> {
+                            submitRangeEvent(event)
+                        }
+                        is BridgeEvent.Done -> {
+                            val wavInfo = tempFile?.let { runCatching { parseWavInfo(it) }.getOrNull() }
+                            if (wavInfo != null && wavInfo.dataSize > streamedPcmBytes) {
+                                if (!ensureStarted(wavInfo.sampleRateHz, wavInfo.audioFormat, wavInfo.channelCount)) {
+                                    break
+                                }
+                                val tailResult = streamWavTail(tempFile, wavInfo)
+                                if (tailResult != TextToSpeech.SUCCESS) {
+                                    val cancelled = tailResult == TextToSpeech.STOPPED || isCancelled()
+                                    if (cancelled) {
+                                        onStopped()
+                                    }
+                                    pendingPreStartEvents.clear()
+                                    onCancelEngine()
+                                    if (cancelled || sinkWriteError) {
+                                        finishDone()
+                                    } else {
+                                        finishError(TextToSpeech.ERROR_OUTPUT)
+                                    }
+                                    break
+                                }
+                            }
+                            if (!ensureStarted(
+                                    wavInfo?.sampleRateHz ?: currentSampleRateHz,
+                                    wavInfo?.audioFormat ?: currentAudioFormat,
+                                    wavInfo?.channelCount ?: currentChannelCount,
+                                )
+                            ) {
+                                break
+                            }
+                            flushAllRangeStarts()
+                            finishDone()
                             break
                         }
-                        flushAllRangeStarts()
-                        finishDone()
-                        break
-                    }
-                    is BridgeEvent.Error -> {
-                        if (!started && !sink.hasStarted() && onBeforePreStartError?.invoke(event.errorCode) == true) {
-                            pendingPreStartEvents.clear()
+                        is BridgeEvent.Error -> {
+                            if (!started && !sink.hasStarted() && onBeforePreStartError?.invoke(event.errorCode) == true) {
+                                pendingPreStartEvents.clear()
+                                break
+                            }
+                            if (started) {
+                                flushAllRangeStarts()
+                            } else {
+                                pendingPreStartEvents.clear()
+                            }
+                            finishError(event.errorCode)
                             break
                         }
-                        if (started) {
-                            flushAllRangeStarts()
-                        } else {
-                            pendingPreStartEvents.clear()
+                        is BridgeEvent.Stopped -> {
+                            onStopped()
+                            if (started) {
+                                flushAllRangeStarts()
+                            } else {
+                                pendingPreStartEvents.clear()
+                            }
+                            finishDone()
+                            break
                         }
-                        finishError(event.errorCode)
-                        break
-                    }
-                    is BridgeEvent.Stopped -> {
-                        if (started) {
-                            flushAllRangeStarts()
-                        } else {
-                            pendingPreStartEvents.clear()
-                        }
-                        finishDone()
-                        break
                     }
                 }
+            } finally {
+                onFramesCompleted(starRangeAdjuster.streamedFrames)
             }
         }
 

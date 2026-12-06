@@ -40,8 +40,10 @@ object GoogleTtsTextProto {
     private const val WIRE_LENGTH_DELIMITED = 2
     private const val WIRE_FIXED32 = 5
 
-    private const val MIN_PROSODY_FACTOR = 0.1f
-    private const val MAX_PROSODY_FACTOR = 4.0f
+    const val MIN_SPEECH_RATE = 0.5f
+    const val MAX_SPEECH_RATE = 4.0f
+    private const val MIN_PITCH_FACTOR = 0.1f
+    private const val MAX_PITCH_FACTOR = 4.0f
 
     fun isSsml(text: CharSequence): Boolean {
         val trimmed = text.toString().trimStart()
@@ -71,12 +73,12 @@ object GoogleTtsTextProto {
         pitch: Float = 1.0f,
     ): ByteArray {
         val safeRate = if (speechRate.isFinite()) {
-            speechRate.coerceIn(MIN_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
+            speechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
         } else {
             1.0f
         }
         val safePitch = if (pitch.isFinite()) {
-            pitch.coerceIn(MIN_PROSODY_FACTOR, MAX_PROSODY_FACTOR)
+            pitch.coerceIn(MIN_PITCH_FACTOR, MAX_PITCH_FACTOR)
         } else {
             1.0f
         }

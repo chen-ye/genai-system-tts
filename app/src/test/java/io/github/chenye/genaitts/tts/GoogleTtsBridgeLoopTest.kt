@@ -1733,7 +1733,7 @@ class GoogleTtsBridgeLoopTest {
         assertEquals(1, cancelSink.doneCount)
         assertEquals(0, cancelSink.errors.size)
 
-        // Case 2: shutdown/stopGeneration flips after Attempt 1 enqueue/pre-start error -> Attempt 2 blocked
+        // Case 2: shutdown flips during Attempt 1 synthesizeToFile -> driveSynthesisEvents stops immediately, Attempt 2 blocked, ERROR_SERVICE
         val shutdownSessions = ConcurrentHashMap<String, UtteranceSession>()
         val shutdownSink = RecordingSink(maxBufferSize = 8)
         val shutdownTriggered = AtomicBoolean(false)
@@ -1766,12 +1766,53 @@ class GoogleTtsBridgeLoopTest {
             invalidateHandle = {},
             createTempFile = { File.createTempFile("bridge_shutdown_", ".wav") },
             isStopOrShutdown = { shutdownTriggered.get() },
+            isShutdown = { shutdownTriggered.get() },
             onFallbackWarning = {},
         )
 
         assertEquals(1, attemptCount2.get())
         assertEquals(0, shutdownSink.doneCount)
-        assertEquals(listOf(TextToSpeech.ERROR_INVALID_REQUEST), shutdownSink.errors)
+        assertEquals(listOf(TextToSpeech.ERROR_SERVICE), shutdownSink.errors)
+
+        // Case 3: shutdown/stopGeneration flips after Attempt 1 pre-start error is polled -> Attempt 2 blocked
+        val postErrorSessions = ConcurrentHashMap<String, UtteranceSession>()
+        val postErrorSink = RecordingSink(maxBufferSize = 8)
+        val attemptCount3 = AtomicInteger(0)
+        var activePostErrorSession: UtteranceSession? = null
+        val postErrorEngine = FakeBridgeTtsHandle(
+            id = "post-error-shutdown",
+            onSynthesize = { _, _, utteranceId, map ->
+                attemptCount3.incrementAndGet()
+                val session = map[utteranceId]!!
+                activePostErrorSession = session
+                session.queue.offer(BridgeEvent.Error(TextToSpeech.ERROR_INVALID_REQUEST))
+                TextToSpeech.SUCCESS
+            },
+        ).also {
+            it.boundVoice = "en-us-x-star02-local"
+            it.sessionsRef = postErrorSessions
+        }
+
+        GoogleTtsPcmBridge.synthesizeWithFallback(
+            rawText = "Hello. World.",
+            matchedVoiceName = "en-us-x-star02-local",
+            normalizedRate = 1.0f,
+            normalizedPitch = 1.0f,
+            useTextProto = true,
+            sink = postErrorSink,
+            initialHandle = postErrorEngine,
+            initialVoiceBound = true,
+            activeUtterances = postErrorSessions,
+            ensureHandle = { postErrorEngine },
+            invalidateHandle = {},
+            createTempFile = { File.createTempFile("bridge_post_error_", ".wav") },
+            isStopOrShutdown = { activePostErrorSession?.queue?.isEmpty() == true },
+            onFallbackWarning = {},
+        )
+
+        assertEquals(1, attemptCount3.get())
+        assertEquals(0, postErrorSink.doneCount)
+        assertEquals(listOf(TextToSpeech.ERROR_INVALID_REQUEST), postErrorSink.errors)
     }
 
     private fun pcm16MonoSamples(count: Int, amplitude: Short): ByteArray {

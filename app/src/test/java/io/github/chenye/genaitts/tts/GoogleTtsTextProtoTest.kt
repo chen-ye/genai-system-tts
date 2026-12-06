@@ -180,6 +180,15 @@ class GoogleTtsTextProtoTest {
 
         assertEquals(1.0f, java.lang.Float.intBitsToFloat(prosody[0].fixed32Bits!!), 0.0f)
         assertEquals(4.0f, java.lang.Float.intBitsToFloat(prosody[1].fixed32Bits!!), 0.0f)
+
+        val lowEncoded = GoogleTtsTextProto.encode(text = "Test.", speechRate = 0.2f, pitch = 0.2f)
+        val lowRoot = parseProtoFields(lowEncoded)
+        val lowMarkup = parseProtoFields(lowRoot[0].bytes!!)
+        val lowAnnotation = parseProtoFields(lowMarkup[1].bytes!!)
+        val lowProsody = parseProtoFields(lowAnnotation[0].bytes!!)
+
+        assertEquals(0.5f, java.lang.Float.intBitsToFloat(lowProsody[0].fixed32Bits!!), 0.0f)
+        assertEquals(0.2f, java.lang.Float.intBitsToFloat(lowProsody[1].fixed32Bits!!), 0.0f)
     }
 
     @Test

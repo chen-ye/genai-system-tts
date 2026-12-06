@@ -25,7 +25,7 @@ Google’s ML Kit GenAI Text-to-Speech API ships 8 expressive, low-latency neura
 - **Full `TextToSpeechService` fidelity beyond raw ML Kit `SpeechSynthesizer`:**
   - **Real-time 24 kHz mono 16-bit PCM streaming** into Android’s `SynthesisCallback` (no waiting for whole-utterance playback).
   - **Speech rate and pitch controls** (tested in-app from `0.5x`–`2.0x` and respected across system TTS callers).
-  - **Multi-sentence prosody (`TextProto`):** Keeps VoiceLM prosody continuous across multi-sentence utterances up to 600 characters (toggleable in-app, with automatic plain-text fallback on pre-start errors).
+  - **Multi-sentence prosody (`TextProto`):** `GoogleTtsPcmBridge` splits plain text into `<= 160`-character sub-utterances before encoding `TextProto` (while `MAX_TEXT_PROTO_LENGTH = 600` remains the encoder cap), avoiding VoiceLM’s ~11.8 s decode ceiling and frame-offset resets (toggleable in-app, with automatic plain-text fallback on pre-start errors).
   - **Word-level highlighting (`onRangeStart` / `SynthesisCallback.rangeStart`):** Normalizes word boundary events across both standard Android and AOSP `FileSynthesisCallback` parameter orderings so reading apps can highlight words as they are spoken.
   - **RIFF/WAVE tail recovery:** Parses the synthesized WAV stream (`fmt ` + `data`) and recovers any trailing PCM bytes if Google TTS binder callbacks drop or time out near the end of an utterance.
   - **Cold-start catalog hydration:** Caches the discovered voice catalog in `SharedPreferences` (`VoiceCatalogSnapshotStore`) so `onLoadLanguage`, `onGetVoices`, and `CheckVoiceDataActivity` respond immediately before async service discovery finishes.
@@ -147,6 +147,8 @@ By default this runs `installDebug`; pass any Gradle tasks to override (for exam
 
 ## Further reading & license
 
+- [Google TTS & ML Kit GenAI Quirks (`QUIRKS.md`)](QUIRKS.md)
+- [Companion Reader Quirks (`tts-reader/QUIRKS.md`)](https://github.com/chen-ye/tts-reader/blob/main/QUIRKS.md)
 - [Design System (`DESIGN.md`)](DESIGN.md)
 - [Engineering & Agent Invariants (`AGENTS.md`)](AGENTS.md)
 - [MIT License (`LICENSE`)](LICENSE)

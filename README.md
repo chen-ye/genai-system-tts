@@ -106,7 +106,7 @@ adb install -r path/to/genai-system-tts.apk
 
 ### Prerequisites
 
-- **JDK 21**
+- **JDK 25 LTS** (recommended; works on JDK 21+)
 - **Gradle `9.9.3`** (included via `./gradlew`)
 - **Android Gradle Plugin `9.5.3`** (built-in Kotlin) and **Kotlin `2.5.0`** (`org.jetbrains.kotlin.plugin.compose`)
 - **Android SDK:** `compileSdk = 37` (`compileSdkMinor = 1`, `platforms;android-37.1`), `targetSdk = 37`, `minSdk = 30`
@@ -119,12 +119,7 @@ ANDROID_HOME=$HOME/Android/Sdk \
 ./gradlew testDebugUnitTest lintDebug assembleDebug --console=plain
 ```
 
-On macOS using Android Studio’s bundled JBR:
-
-```bash
-./gradlew -Dorg.gradle.java.home="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
-  testDebugUnitTest lintDebug assembleDebug --console=plain
-```
+*(If no system JDK or `JAVA_HOME` is configured on macOS, set `JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradlew ...` to use Android Studio’s bundled JBR, since `./gradlew` requires `JAVA_HOME` or `java` on `PATH` before `-Dorg.gradle.java.home` is read.)*
 
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`.
 

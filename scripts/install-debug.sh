@@ -86,8 +86,36 @@ if [[ -z "${OPENCHAMBER_VERSION_CODE:-}" && "$has_version_code_arg" == false ]];
   fi
 fi
 
-if [[ "$(uname -s)" == "Darwin" && "$has_java_home_arg" == false && -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]]; then
-  gradle_args+=("-Dorg.gradle.java.home=/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+is_working_java() {
+  local bin="$1"
+  if [[ "$(uname -s)" == "Darwin" && "$bin" == "/usr/bin/java" ]]; then
+    /usr/libexec/java_home >/dev/null 2>&1
+    return $?
+  fi
+  "$bin" -version >/dev/null 2>&1
+}
+
+has_system_java=false
+if [[ -n "${JAVA_HOME:-}" ]]; then
+  if [[ "$(uname -s)" == "Darwin" && "${JAVA_HOME%/}" == "/usr" ]]; then
+    unset JAVA_HOME
+  elif [[ -x "${JAVA_HOME%/}/bin/java" ]] && is_working_java "${JAVA_HOME%/}/bin/java"; then
+    has_system_java=true
+  else
+    unset JAVA_HOME
+  fi
+fi
+
+if [[ "$has_system_java" == false ]]; then
+  java_bin="$(command -v java 2>/dev/null || true)"
+  if [[ -n "$java_bin" ]] && is_working_java "$java_bin"; then
+    has_system_java=true
+  fi
+fi
+
+if [[ "$(uname -s)" == "Darwin" && "$has_java_home_arg" == false && "$has_system_java" == false && -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]]; then
+  export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+  gradle_args+=("-Dorg.gradle.java.home=$JAVA_HOME")
 fi
 
 if [[ "$#" -eq 0 ]]; then
